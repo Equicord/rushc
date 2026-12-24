@@ -872,6 +872,24 @@ impl<'a> Parser<'a> {
                 .is_some_and(|token| token.kind == Kind::Open(0) && token.symbol == word::LITERAL)
     }
 
+    fn is_captured_literal(&self) -> bool {
+        let mut rest = self.tokens[self.at..].iter();
+        let inner = rest.find(|token| !matches!(token.kind, Kind::Open(0) | Kind::Punct(b'-')));
+        let is_literal = inner.is_some_and(|token| {
+            matches!(token.symbol, word::TRUE | word::FALSE)
+                || !matches!(
+                    token.kind,
+                    Kind::Ident
+                        | Kind::RawIdent
+                        | Kind::Lifetime
+                        | Kind::Open(_)
+                        | Kind::Close(_)
+                        | Kind::Punct(_)
+                )
+        });
+        is_literal && matches!(rest.next(), Some(token) if token.kind == Kind::Close(0))
+    }
+
     fn literal(&mut self) -> Parse<Expr> {
         let at = self.at as u32;
         if self.eat("-") {
@@ -881,7 +899,7 @@ impl<'a> Parser<'a> {
                 at,
             });
         }
-        if self.captured(word::LITERAL) {
+        if self.captured(word::LITERAL) || self.captured(word::EXPR) {
             self.at += 1;
             let value = self.literal()?;
             self.close()?;
@@ -2152,7 +2170,11 @@ impl<'a> Parser<'a> {
             word::VIS => {
                 ident || self.is(",") || self.opens(0) || self.begins_fragment(word::TY, edition)
             }
-            word::LITERAL => self.is_literal(0) || self.is("-") && !token.joint,
+            word::LITERAL => {
+                self.is_literal(0)
+                    || self.is("-") && !token.joint
+                    || self.captured(word::EXPR) && self.is_captured_literal()
+            }
             word::LIFETIME => token.kind == Kind::Lifetime,
             word::IDENT => ident && word != word::UNDERSCORE,
             _ => !self.closes(),

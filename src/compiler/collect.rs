@@ -74,10 +74,17 @@ pub struct OpaqueData {
     pub bounds: Rc<[Predicate]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    Signature,
+    Nested,
+    Body,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AnonData {
     pub owner: ItemId,
-    pub in_body: bool,
+    pub origin: Origin,
     pub expr: hir::ExprId,
     pub ty: Ty,
 }
@@ -104,7 +111,7 @@ pub struct Types<'s> {
     pub opaques: Vec<OpaqueData>,
     opaque_ids: Map<(ItemId, hir::TypeId), OpaqueId>,
     pub anons: Vec<AnonData>,
-    anon_ids: Map<(ItemId, bool, hir::ExprId), AnonId>,
+    anon_ids: Map<(ItemId, Origin, hir::ExprId), AnonId>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +127,7 @@ pub struct Lowering<'a, 's, 't> {
     owner: ItemId,
     tree: &'t Tree,
     in_body: bool,
+    origin: Origin,
     counts: Vec<u32>,
     frames: Vec<(u32, u32)>,
     elide: Elide,
@@ -295,6 +303,7 @@ impl<'s> Types<'s> {
             owner,
             tree,
             in_body: false,
+            origin: Origin::Signature,
             counts: vec![0],
             frames: Vec::new(),
             elide,
@@ -312,9 +321,11 @@ impl<'s> Types<'s> {
         owner: ItemId,
         tree: &'t Tree,
         holes: &'a mut dyn Holes,
+        origin: Origin,
     ) -> Lowering<'a, 's, 't> {
         let mut lowering = self.lowering(owner, tree, Elide::Erased);
         lowering.in_body = true;
+        lowering.origin = origin;
         lowering.holes = Some(holes);
         lowering
     }
@@ -1506,14 +1517,14 @@ impl Lowering<'_, '_, '_> {
                 }
             },
             _ => {
-                let key = (self.owner, self.in_body, id);
+                let key = (self.owner, self.origin, id);
                 let made = match self.types.anon_ids.get(&key) {
                     Some(made) => *made,
                     None => {
                         let made = self.types.anons.len() as AnonId;
                         self.types.anons.push(AnonData {
                             owner: self.owner,
-                            in_body: self.in_body,
+                            origin: self.origin,
                             expr: id,
                             ty,
                         });

@@ -131,6 +131,7 @@ impl Writer<'_> {
 }
 
 const BOTH: &str = "(self, other)";
+const UNREACHABLE: &str = "_ => unsafe { __derive_crate::intrinsics::unreachable() } }";
 
 #[allow(clippy::too_many_arguments)]
 pub fn derive(
@@ -141,6 +142,7 @@ pub fn derive(
     source: &[Token],
     mark: u32,
     with_copy: bool,
+    with_ord: bool,
     at: u32,
 ) -> Result<Vec<Token>, Error> {
     let fail = |message| Err(Error { at, message });
@@ -534,7 +536,11 @@ pub fn derive(
                         }
                     }
                     if !is_struct {
-                        writer.text(if shapes.len() > 1 { "_ => true }" } else { "}" })?;
+                        writer.text(match shapes.len() {
+                            1 => "}",
+                            all if filled < all => "_ => true }",
+                            _ => UNREACHABLE,
+                        })?;
                     }
                 }
                 writer.text("}")?;
@@ -573,12 +579,37 @@ pub fn derive(
                     .iter()
                     .filter(|shape| !shape.fields.is_empty())
                     .count();
+                let has_types = generics
+                    .params
+                    .iter()
+                    .any(|param| matches!(param.kind, GenericKind::Type(..)));
+                let bare = match &item.kind {
+                    ItemKind::Struct(_, fields) => matches!(fields, Fields::Unit),
+                    _ => shapes.len() == 1 && filled == 0,
+                };
+                let dataful: Vec<usize> = (0..shapes.len())
+                    .filter(|at| !shapes[*at].fields.is_empty())
+                    .collect();
+                let gap = dataful.windows(2).any(|pair| pair[1] - pair[0] > 2);
+                let tags_first = dataful.len() > 2 && gap;
                 if shapes.is_empty() {
                     writer.text("match *self {}")?;
+                } else if with_ord && *name == "cmp::PartialOrd" && !has_types && !bare {
+                    writer.text(
+                        "__derive_crate::option::Option::Some(
+                            __derive_crate::cmp::Ord::cmp(self, other))",
+                    )?;
                 } else if is_struct {
                     writer.chain(&shapes[0], true, packed, call, equal)?;
                 } else {
                     let whole = shapes.len() == 1;
+                    let tags = format!(
+                        "{call}(&__derive_crate::intrinsics::discriminant_value(self),
+                         &__derive_crate::intrinsics::discriminant_value(other))"
+                    );
+                    if tags_first {
+                        writer.text(&format!("match {tags} {{ {equal} =>"))?;
+                    }
                     if filled > 0 {
                         writer.text(&format!("match {BOTH} {{"))?;
                         for shape in shapes.iter().filter(|shape| !shape.fields.is_empty()) {
@@ -591,17 +622,14 @@ pub fn derive(
                             writer.text(",")?;
                         }
                     }
-                    if !whole {
-                        writer.text(if filled > 0 { "_ =>" } else { "" })?;
-                        writer.text(&format!(
-                            "{call}(&__derive_crate::intrinsics::discriminant_value(self),
-                             &__derive_crate::intrinsics::discriminant_value(other))"
-                        ))?;
+                    if whole {
+                        writer.text(if filled > 0 { "}" } else { equal })?;
                     } else if filled == 0 {
-                        writer.text(equal)?;
-                    }
-                    if filled > 0 {
-                        writer.text("}")?;
+                        writer.text(&tags)?;
+                    } else if !tags_first {
+                        writer.text(&format!("_ => {tags} }}"))?;
+                    } else {
+                        writer.text(&format!("_ => {equal} }}, cmp => cmp }}"))?;
                     }
                 }
                 writer.text("}")?;

@@ -1470,9 +1470,12 @@ impl Session {
         for at in 0..found.len() {
             let (ref derive, id, kind) = found[at];
             let item = derive.item;
-            let with_copy = found
-                .iter()
-                .any(|other| other.0.item == item && other.2 == word::COPY_TRAIT);
+            let along = |kind| {
+                let mut all = found.iter();
+                all.any(|other| other.0.item == item && other.2 == kind)
+            };
+            let with_copy = along(word::COPY_TRAIT);
+            let with_ord = along(word::ORD_TRAIT);
             if kind == word::PROC_MACRO {
                 continue;
             }
@@ -1483,8 +1486,9 @@ impl Session {
             let ast = data.item.clone();
             let expansion = self.expansion(id, derive.at, 0);
             let mark = self.marks.apply(0, expansion);
-            let output =
-                super::derive::derive(self, krate, kind, &ast, &input, mark, with_copy, derive.at);
+            let output = super::derive::derive(
+                self, krate, kind, &ast, &input, mark, with_copy, with_ord, derive.at,
+            );
             let parsed = output.and_then(|output| {
                 let buffer = self.buffer(output);
                 let tokens = self.buffers[buffer as usize].clone();
@@ -2360,9 +2364,11 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::build::{Made, build_item, build_signature};
     use super::super::check::{Index, Typed, check_body, check_signature};
+    use super::super::mir::{self, Verifier};
     use super::super::solve::{Solver, check_impls};
-    use super::super::ty::{Flags, FnItem, Ty};
+    use super::super::ty::{Flags, FnItem, Ty, TyKind};
     use super::*;
     use crate::compiler::collect::Types;
     use crate::compiler::hir;
@@ -2391,6 +2397,48 @@ mod tests {
                 .iter()
                 .any(|token| session.interner.text(token.symbol) == "automatically_derived")
         })
+    }
+
+    fn record(
+        solver: &mut Solver,
+        item: ItemId,
+        made: Made,
+        lowering: &mut HashMap<String, (usize, Vec<String>)>,
+        mirs: &mut HashMap<CrateId, String>,
+        blocks: &mut usize,
+    ) {
+        let env = solver.env(item);
+        let mut found = made.problems;
+        for body in &made.bodies {
+            *blocks += body.blocks.len();
+            if std::env::var_os("RUSHC_MIR").is_some() {
+                *mirs.entry(solver.types.crate_of(item)).or_default() += &list_mir(solver, body);
+            }
+            let mut verifier = Verifier {
+                solver: &mut *solver,
+                env,
+                body,
+                problems: Vec::new(),
+            };
+            verifier.run();
+            let list = verifier.problems.into_iter();
+            found.extend(list.map(|text| (body.vars[0].span, text)));
+        }
+        if std::env::var_os("RUSHC_SHOW").is_some() {
+            for body in &made.bodies {
+                println!("{}", body.show(solver));
+            }
+        }
+        for (span, text) in found {
+            let shape: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+            let shape = shape.chars().take(48).collect();
+            let entry = lowering.entry(shape).or_insert_with(|| (0, Vec::new()));
+            entry.0 += 1;
+            if entry.1.len() < 5 {
+                let place = solver.types.session.location(span.at);
+                entry.1.push(format!("{place}: {text}"));
+            }
+        }
     }
 
     fn listing(session: &Session, krate: CrateId) -> HashMap<String, usize> {
@@ -2469,6 +2517,79 @@ mod tests {
         }
         path.reverse();
         path.join("::")
+    }
+
+    fn list_mir(solver: &Solver, mir: &mir::Body) -> String {
+        use mir::{End, Operand, Source, Stmt, Value};
+        let types = &solver.types;
+        let kind = match mir.source {
+            Source::Item(item) if matches!(types.kind(item), ItemKind::Fn(_)) => "fn",
+            Source::Item(_) => "const",
+            Source::Closure(_) => "closure",
+            _ => "anon",
+        };
+        let span = mir.vars[0].span;
+        let place = match types.session.position(span.at) {
+            Some((file, line, column)) => format!("{}:{line}:{column}", file.display()),
+            None => "unknown".into(),
+        };
+        let mut counts = [0; 12];
+        let mut calls = Vec::new();
+        for block in &mir.blocks {
+            for (stmt, _) in &block.stmts {
+                match stmt {
+                    Stmt::Live(_) => counts[0] += 1,
+                    Stmt::Dead(_) => counts[1] += 1,
+                    Stmt::Assign(_, value) => {
+                        counts[2] += 1;
+                        let plain = match value {
+                            Value::Ref(mir::Borrow::Shared, from)
+                                if matches!(from.parts.last(), Some(mir::Part::Deref)) =>
+                            {
+                                let mut from = from.clone();
+                                from.parts.pop();
+                                let ty = from.ty(solver, &mir.vars);
+                                ty.is_some_and(|ty| matches!(ty.kind(), TyKind::Ref(..)))
+                            }
+                            _ => false,
+                        };
+                        counts[10] += usize::from(matches!(value, Value::Ref(..)) && !plain);
+                        counts[11] += usize::from(matches!(value, Value::Cast(..)));
+                    }
+                }
+            }
+            match &block.end {
+                End::Call(call) => {
+                    counts[3] += 1;
+                    let name = match &call.func {
+                        Operand::Const(func) => match func.ty.kind() {
+                            TyKind::FnDef(FnItem::Fn(item), _) => {
+                                types.session.interner.text(types.name(*item))
+                            }
+                            _ => "other",
+                        },
+                        _ => "pointer",
+                    };
+                    calls.push(format!("{name}/{}", call.args.len()));
+                }
+                End::Drop { .. } => counts[4] += 1,
+                End::Assert { .. } => counts[5] += 1,
+                End::Switch { cases, .. } => {
+                    counts[6] += 1;
+                    counts[7] += cases.len();
+                }
+                End::Asm(_) => counts[8] += 1,
+                End::Return => counts[9] += 1,
+                _ => {}
+            }
+        }
+        calls.sort();
+        let counts: Vec<String> = counts.iter().map(usize::to_string).collect();
+        format!(
+            "{place}\t{kind}\t{}\t{}\n",
+            counts.join(" "),
+            calls.join(" ")
+        )
     }
 
     fn list_body(solver: &mut Solver, item: ItemId, body: &hir::Body, typed: &Typed) -> String {
@@ -3021,6 +3142,12 @@ mod tests {
                 println!("methods listed in {:?}", start.elapsed());
                 let mut last = CrateId::MAX;
                 let (mut done, mut broken, mut skipped) = (0, 0, 0);
+                let (mut built, mut blocks) = (0, 0);
+                let mir_to = std::env::var_os("RUSHC_MIR").map(PathBuf::from);
+                let mut mirs: HashMap<CrateId, String> = HashMap::new();
+                let mut files: HashMap<CrateId, PathBuf> = HashMap::new();
+                let mut building = Duration::ZERO;
+                let mut lowering: HashMap<String, (usize, Vec<String>)> = HashMap::new();
                 let mut slow: Vec<(Duration, ItemId)> = Vec::new();
                 let mut tally: [(usize, Vec<String>); 4] = Default::default();
                 let types_to = std::env::var_os("RUSHC_BODIES").map(PathBuf::from);
@@ -3047,6 +3174,27 @@ mod tests {
                     match std::panic::catch_unwind(run) {
                         Err(_) => println!("  panicked in {}", solver.types.item_place(*item)),
                         Ok(typed) => {
+                            let begun = Instant::now();
+                            let run = std::panic::AssertUnwindSafe(|| {
+                                build_item(&mut solver, &index, *item, body, &typed, true)
+                            });
+                            match std::panic::catch_unwind(run) {
+                                Err(_) => {
+                                    println!("  mir panicked in {}", solver.types.item_place(*item))
+                                }
+                                Ok(made) => {
+                                    building += begun.elapsed();
+                                    built += made.bodies.len();
+                                    record(
+                                        &mut solver,
+                                        *item,
+                                        made,
+                                        &mut lowering,
+                                        &mut mirs,
+                                        &mut blocks,
+                                    );
+                                }
+                            }
                             let data = &solver.types.session.items[*item as usize];
                             let parent = data
                                 .parent
@@ -3080,6 +3228,10 @@ mod tests {
                     broken += usize::from(solver.types.session.problems.len() > before);
                 }
                 for (krate, name) in &names {
+                    if let (Some(folder), Some(text)) = (&mir_to, mirs.remove(krate)) {
+                        std::fs::write(folder.join(name), text).unwrap();
+                        files.insert(*krate, folder.join(name));
+                    }
                     if let (Some(folder), Some(text)) = (&types_to, lists.remove(krate)) {
                         std::fs::write(folder.join(name), text).unwrap();
                     }
@@ -3115,9 +3267,36 @@ mod tests {
                         solver.enter_crate(krate);
                         last = krate;
                     }
-                    done += usize::from(check_signature(&mut solver, &mut index, item).is_some());
+                    if let Some(typed) = check_signature(&mut solver, &mut index, item) {
+                        done += 1;
+                        let made = build_signature(&mut solver, &index, item, &typed);
+                        built += made.bodies.len();
+                        record(
+                            &mut solver,
+                            item,
+                            made,
+                            &mut lowering,
+                            &mut mirs,
+                            &mut blocks,
+                        );
+                    }
                 }
                 println!("checked constants of {done} items in {:?}", start.elapsed());
+                println!("built {built} MIR bodies with {blocks} blocks in {building:?}");
+                let mut lowering: Vec<_> = lowering.into_values().collect();
+                lowering.sort_by_key(|kind| std::cmp::Reverse(kind.0));
+                for (count, list) in lowering.iter().take(40) {
+                    println!("  {count} MIR problems:");
+                    for line in list {
+                        println!("      {line}");
+                    }
+                }
+                for (krate, text) in mirs {
+                    if let Some(path) = files.get(&krate) {
+                        let before = std::fs::read_to_string(path).unwrap();
+                        std::fs::write(path, before + &text).unwrap();
+                    }
+                }
             }
             let mut kinds: HashMap<String, (usize, u32)> = HashMap::new();
             for problem in &session.problems {

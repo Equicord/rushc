@@ -234,6 +234,8 @@ pub struct Solver<'s> {
     envs: Vec<Env>,
     answers: Map<(EnvId, ItemId, Args), Answer>,
     projected: Map<(EnvId, ItemId, Args), Arg>,
+    drops: Map<(EnvId, Ty), bool>,
+    drop_impls: Map<ItemId, Option<ItemId>>,
     stack: Vec<Frame>,
     lowest: usize,
 }
@@ -404,6 +406,8 @@ impl<'s> Solver<'s> {
             }],
             answers: Map::default(),
             projected: Map::default(),
+            drops: Map::default(),
+            drop_impls: Map::default(),
             stack: Vec::new(),
             lowest: usize::MAX,
         };
@@ -456,6 +460,7 @@ impl<'s> Solver<'s> {
             self.visible = visible;
             self.answers.clear();
             self.projected.clear();
+            self.drops.clear();
         }
     }
 
@@ -465,6 +470,94 @@ impl<'s> Solver<'s> {
 
     pub fn impl_ref(&self, item: ItemId) -> Option<(ItemId, Args)> {
         self.impl_refs.get(&item).copied()
+    }
+
+    pub fn drop_impl(&mut self, item: ItemId) -> Option<ItemId> {
+        if let Some(found) = self.drop_impls.get(&item) {
+            return *found;
+        }
+        let list = self.impls.get(&self.lang.drop);
+        let list = list.and_then(|list| list.by_type.get(&Simple::Adt(item)));
+        let made = list.and_then(|list| list.first().copied());
+        self.drop_impls.insert(item, made);
+        made
+    }
+
+    pub fn is_copy(&mut self, env: EnvId, ty: Ty) -> bool {
+        match ty.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Ptr(..)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(_) => true,
+            TyKind::Ref(_, _, mutable) => !mutable,
+            TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) | TyKind::Foreign(_) => false,
+            TyKind::Array(inner, _) => self.is_copy(env, *inner),
+            TyKind::Tuple(args) => args.types().all(|ty| self.is_copy(env, ty)),
+            _ => {
+                let goal = self.trait_goal(self.lang.copy, ty);
+                self.evaluate(env, goal, 0) == Answer::Yes
+            }
+        }
+    }
+
+    pub fn needs_drop(&mut self, env: EnvId, ty: Ty) -> bool {
+        match ty.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Str
+            | TyKind::Foreign(_)
+            | TyKind::Ref(..)
+            | TyKind::Ptr(..)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(_)
+            | TyKind::Pattern(..)
+            | TyKind::Error => return false,
+            TyKind::Dyn(..) | TyKind::Coroutine(..) => return true,
+            TyKind::Slice(inner) => return self.needs_drop(env, *inner),
+            TyKind::Array(inner, count) => {
+                return count.as_bits() != Some(0) && self.needs_drop(env, *inner);
+            }
+            TyKind::Tuple(args) => return args.types().any(|ty| self.needs_drop(env, ty)),
+            _ => {}
+        }
+        if let Some(found) = self.drops.get(&(env, ty)) {
+            return *found;
+        }
+        self.drops.insert((env, ty), false);
+        let made = match ty.kind() {
+            TyKind::Adt(item, _) if *item == self.lang.manually_drop => false,
+            TyKind::Adt(item, _) if *item == self.lang.owned_box => true,
+            TyKind::Adt(item, args) => {
+                if self.drop_impl(*item).is_some() {
+                    true
+                } else if let ItemKind::Union(..) = self.types.kind(*item) {
+                    false
+                } else {
+                    let fields = self.fields(*item);
+                    fields.iter().flat_map(|list| list.iter()).any(|field| {
+                        let field = self.normalize_closed(env, subst(*field, args));
+                        self.needs_drop(env, field)
+                    })
+                }
+            }
+            TyKind::Closure(id, args) => {
+                let captures = self.closures[*id as usize].captures.clone();
+                captures.into_iter().flatten().any(|ty| {
+                    let ty = self.normalize_closed(env, subst(ty, args));
+                    self.needs_drop(env, ty)
+                })
+            }
+            _ => !self.is_copy(env, ty),
+        };
+        self.drops.insert((env, ty), made);
+        made
     }
 
     pub fn is_negative(&self, item: ItemId) -> bool {

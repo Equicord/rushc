@@ -1,13 +1,13 @@
 use super::ast::{Binary, Fields, ItemKind, Unary};
-use super::collect::{Holes, Lowering, Param};
+use super::collect::{Holes, Lowering, Origin, Param};
 use super::hir::*;
 use super::infer::Table;
 use super::resolve::{ItemId, ModuleId, Res};
 use super::solve::{Answer, Goal, Simple, Solver, Step};
 use super::token::{Symbol, word};
 use super::ty::{
-    Arg as Term, Args, ClosureId, Const, Flags, Float, FnItem, Fold, Folder, Infer, Int, Map,
-    OpaqueId, Set, Sig, Ty, TyKind, strip, subst,
+    AnonId, Arg as Term, Args, ClosureId, Const, Flags, Float, FnItem, Fold, Folder, Infer, Int,
+    Map, OpaqueId, Set, Sig, Ty, TyKind, strip, subst,
 };
 use std::mem::{replace, take};
 use std::rc::Rc;
@@ -68,6 +68,9 @@ pub struct Typed {
     pub captures: Map<ClosureId, Vec<super::capture::Capture>>,
     pub types: Map<TypeId, Ty>,
     pub coerced_casts: Set<ExprId>,
+    pub output: Option<Ty>,
+    pub opaques: Vec<(OpaqueId, Args, Ty)>,
+    pub anons: Vec<AnonId>,
 }
 
 #[derive(Default)]
@@ -200,6 +203,7 @@ pub struct Checker<'a, 's, 't> {
     pub index: &'a mut Index,
     pub tree: &'t Tree,
     pub owner: ItemId,
+    origin: Origin,
     pub env: super::solve::EnvId,
     pub module: ModuleId,
     pub names: Rc<[Param]>,
@@ -311,6 +315,7 @@ impl<'a, 's, 't> Checker<'a, 's, 't> {
             index,
             tree,
             owner,
+            origin: Origin::Body,
         }
     }
 
@@ -547,7 +552,7 @@ impl<'a, 's, 't> Checker<'a, 's, 't> {
     pub fn lowered<T>(&mut self, run: impl FnOnce(&mut Lowering<'_, 's, 't>) -> T) -> T {
         let Solver { types, table, .. } = &mut *self.solver;
         let mut holes = Fresh { table };
-        run(&mut types.in_body(self.owner, self.tree, &mut holes))
+        run(&mut types.in_body(self.owner, self.tree, &mut holes, self.origin))
     }
 
     pub fn written(&mut self, id: TypeId) -> Ty {
@@ -1703,7 +1708,11 @@ impl<'a, 's, 't> Checker<'a, 's, 't> {
         let signature = self.solver.types.signature(owner);
         let Solver { types, table, .. } = &mut *self.solver;
         let mut holes = Fresh { table };
-        strip(types.in_body(owner, &signature.tree, &mut holes).ty(ty))
+        strip(
+            types
+                .in_body(owner, &signature.tree, &mut holes, Origin::Signature)
+                .ty(ty),
+        )
     }
 
     fn base_type(&mut self, path: &'t Path, count: usize) -> Ty {
@@ -2611,7 +2620,7 @@ impl<'a, 's, 't> Checker<'a, 's, 't> {
         while first < self.solver.types.anons.len() {
             let anon = self.solver.types.anons[first];
             first += 1;
-            if anon.owner == self.owner && anon.in_body {
+            if anon.owner == self.owner && anon.origin == self.origin {
                 let ty = self.normal(strip(anon.ty), Span::default());
                 self.constant(anon.expr, ty);
             }
@@ -2790,16 +2799,30 @@ pub fn check_body(solver: &mut Solver, index: &mut Index, item: ItemId, body: &B
         let mut merge = check.returns.take().unwrap();
         check.merge(&mut merge, body.value, ty);
         check.same(span, output, merge.complete());
+        check.typed.output = Some(output);
     } else {
         let ty = strip(check.solver.types.type_of(item));
         let ty = check.normal(ty, span);
         check.expr_coerces(body.value, ty);
+        check.typed.output = Some(ty);
     }
     check.constants(first);
     check.close();
-    let typed = check.typed;
+    let mut typed = check.typed;
+    let table = &solver.table;
+    typed.output = typed.output.map(|ty| table.resolve(ty));
+    typed.opaques = take(&mut solver.defining);
+    for (_, args, ty) in &mut typed.opaques {
+        *args = solver.table.resolve(*args);
+        *ty = solver.table.resolve(*ty);
+    }
+    typed.anons = (first as AnonId..solver.types.anons.len() as AnonId)
+        .filter(|id| {
+            let anon = &solver.types.anons[*id as usize];
+            anon.owner == item && anon.origin == Origin::Body
+        })
+        .collect();
     solver.body_open = false;
-    solver.defining.clear();
     typed
 }
 
@@ -2809,7 +2832,7 @@ pub fn check_signature(solver: &mut Solver, index: &mut Index, item: ItemId) -> 
         .types
         .anons
         .iter()
-        .filter(|anon| anon.owner == item && !anon.in_body)
+        .filter(|anon| anon.owner == item && anon.origin == Origin::Signature)
         .map(|anon| (anon.expr, strip(anon.ty)))
         .collect();
     match &signature.kind {
@@ -2835,6 +2858,7 @@ pub fn check_signature(solver: &mut Solver, index: &mut Index, item: ItemId) -> 
         return None;
     }
     let mut check = Checker::new(solver, index, &signature.tree, item);
+    check.origin = Origin::Nested;
     let first = check.solver.types.anons.len();
     for (id, ty) in list {
         let ty = check.normal(ty, signature.tree.exprs[id as usize].span);
@@ -2842,7 +2866,13 @@ pub fn check_signature(solver: &mut Solver, index: &mut Index, item: ItemId) -> 
     }
     check.constants(first);
     check.close();
-    let typed = check.typed;
+    let mut typed = check.typed;
     solver.body_open = false;
+    typed.anons = (first as AnonId..solver.types.anons.len() as AnonId)
+        .filter(|id| {
+            let anon = &solver.types.anons[*id as usize];
+            anon.owner == item && anon.origin == Origin::Nested
+        })
+        .collect();
     Some(typed)
 }

@@ -77,7 +77,8 @@ words! {
     BREAK_VARIANT "Break" CONTINUE_VARIANT "Continue" RANGE "Range" RANGE_FROM "RangeFrom"
     RANGE_FULL "RangeFull" RANGE_TO "RangeTo" RANGE_TO_INCLUSIVE "RangeToInclusive"
     RANGE_INCLUSIVE_NEW "range_inclusive_new" FORMAT_ARGUMENTS "format_arguments"
-    FORMAT_ARGUMENT "format_argument" FROM_STR "from_str" FROM_USIZE "from_usize"
+    FORMAT_ARGUMENT "format_argument" FROM_STR "from_str" FROM_STR_NONCONST "from_str_nonconst"
+    FROM_USIZE "from_usize"
     OUTPUT "Output" PIN "pin" PANIC "panic" FIELD_OF "field_of" LOG_SYNTAX "log_syntax"
     TRACE_MACROS "trace_macros"
 }

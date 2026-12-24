@@ -6,6 +6,7 @@ use super::parser::{Parser, group_end};
 use super::resolve::{Session, comma, unescape, unquote};
 use super::token::{Name, Symbol, Token, word};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 const FILL: u32 = ' ' as u32;
 const PLUS: u32 = 1 << 21;
@@ -18,19 +19,28 @@ const WIDTH: u32 = 1 << 27;
 const PRECISION: u32 = 1 << 28;
 const UNALIGNED: u32 = 3 << 29;
 
+#[derive(Clone, Copy)]
 enum Count {
     Fixed(u16),
     Arg(usize),
 }
 
+#[derive(Clone)]
 enum Piece {
     Text(String),
     Value {
         arg: usize,
+        with: &'static str,
         flags: u32,
         width: Option<Count>,
         precision: Option<Count>,
     },
+}
+
+#[derive(Clone)]
+pub struct Formatted {
+    pieces: Vec<Piece>,
+    values: Vec<ExprId>,
 }
 
 struct Format<'a> {
@@ -39,7 +49,6 @@ struct Format<'a> {
     explicit: usize,
     captures: bool,
     next: usize,
-    wanted: Vec<(usize, &'static str)>,
 }
 
 impl Format<'_> {
@@ -94,14 +103,6 @@ impl Format<'_> {
         Ok(self.next - 1)
     }
 
-    fn want(&mut self, arg: usize, with: &'static str) -> usize {
-        let found = self.wanted.iter().position(|&other| other == (arg, with));
-        found.unwrap_or_else(|| {
-            self.wanted.push((arg, with));
-            self.wanted.len() - 1
-        })
-    }
-
     fn count(&mut self) -> Result<Option<Count>, &'static str> {
         let end = self
             .text
@@ -110,7 +111,7 @@ impl Format<'_> {
         if self.text[end..].starts_with('$') {
             let arg = self.arg()?.ok_or("expected a value before $")?;
             self.text = &self.text[1..];
-            return Ok(Some(Count::Arg(self.want(arg, "from_usize"))));
+            return Ok(Some(Count::Arg(arg)));
         }
         let digits = self
             .text
@@ -189,7 +190,7 @@ impl Format<'_> {
             if self.eat('.') {
                 precision = if self.eat('*') {
                     let arg = self.follow()?;
-                    Some(Count::Arg(self.want(arg, "from_usize")))
+                    Some(Count::Arg(arg))
                 } else {
                     self.count()?
                 };
@@ -232,7 +233,8 @@ impl Format<'_> {
             None => self.follow()?,
         };
         Ok(Piece::Value {
-            arg: self.want(arg, with),
+            arg,
+            with,
             flags: flags | fill | align,
             width,
             precision,
@@ -240,7 +242,49 @@ impl Format<'_> {
     }
 }
 
-fn template(pieces: &[Piece]) -> Vec<u8> {
+fn shift(pieces: &mut [Piece], to: impl Fn(usize) -> usize) {
+    for piece in pieces {
+        if let Piece::Value {
+            arg,
+            width,
+            precision,
+            ..
+        } = piece
+        {
+            *arg = to(*arg);
+            for count in [width, precision] {
+                if let Some(Count::Arg(arg)) = count {
+                    *arg = to(*arg);
+                }
+            }
+        }
+    }
+}
+
+fn uses(pieces: &[Piece], index: usize) -> usize {
+    let is_it = |count: &Option<Count>| matches!(count, Some(Count::Arg(arg)) if *arg == index);
+    let found = pieces.iter().map(|piece| match piece {
+        Piece::Value {
+            arg,
+            width,
+            precision,
+            ..
+        } => (*arg == index) as usize + is_it(width) as usize + is_it(precision) as usize,
+        Piece::Text(_) => 0,
+    });
+    found.sum()
+}
+
+fn want(wanted: &mut Vec<(usize, &'static str)>, arg: usize, with: &'static str) -> usize {
+    let found = wanted.iter().position(|&other| other == (arg, with));
+    found.unwrap_or_else(|| {
+        wanted.push((arg, with));
+        wanted.len() - 1
+    })
+}
+
+fn template(pieces: &[Piece]) -> (Vec<u8>, Vec<(usize, &'static str)>) {
+    let mut wanted = Vec::new();
     let mut bytes = Vec::new();
     let mut next = 0;
     for piece in pieces {
@@ -264,38 +308,40 @@ fn template(pieces: &[Piece]) -> Vec<u8> {
             }
             Piece::Value {
                 arg,
+                with,
                 flags,
                 width,
                 precision,
             } => {
                 let start = bytes.len();
                 bytes.push(0xC0);
+                let index = want(&mut wanted, *arg, with);
                 if *flags != FILL | UNALIGNED {
                     bytes[start] |= 1;
                     bytes.extend(flags.to_le_bytes());
                 }
                 for (count, set, indirect) in [(width, 2, 16), (precision, 4, 32)] {
                     let value = match count {
+                        Some(Count::Fixed(0)) | None => continue,
                         Some(Count::Fixed(value)) => *value,
-                        Some(Count::Arg(index)) => {
+                        Some(Count::Arg(arg)) => {
                             bytes[start] |= indirect;
-                            *index as u16
+                            want(&mut wanted, *arg, "from_usize") as u16
                         }
-                        None => continue,
                     };
                     bytes[start] |= set;
                     bytes.extend(value.to_le_bytes());
                 }
-                if *arg != next {
+                if index != next {
                     bytes[start] |= 8;
-                    bytes.extend((*arg as u16).to_le_bytes());
+                    bytes.extend((index as u16).to_le_bytes());
                 }
-                next = arg + 1;
+                next = index + 1;
             }
         }
     }
     bytes.push(0);
-    bytes
+    (bytes, wanted)
 }
 
 impl Session {
@@ -620,16 +666,15 @@ impl Lower<'_> {
             explicit: args.len(),
             captures: literal.is_some(),
             next: 0,
-            wanted: Vec::new(),
         };
         let start = literal.map_or(span.at, |token| token.start);
         let pieces = format
             .pieces()
             .map_err(|message| Error { at: start, message })?;
-        let Format { names, wanted, .. } = format;
+        let names = format.names;
         let mut values = Vec::new();
         for (index, (_, value)) in args.iter().enumerate() {
-            if !wanted.iter().any(|&(arg, _)| arg == index) {
+            if uses(&pieces, index) == 0 {
                 let at = self.span(value.at).at;
                 self.session
                     .problem(at, "the format string never uses this");
@@ -647,18 +692,26 @@ impl Lower<'_> {
             };
             values.push(self.name_expr(name, place));
         }
+        let from_str = if values.is_empty() {
+            word::FROM_STR
+        } else {
+            word::FROM_STR_NONCONST
+        };
+        let (pieces, values) = self.flatten(pieces, values);
+        let kept = Formatted {
+            pieces: pieces.clone(),
+            values: values.clone(),
+        };
+        let (bytes, wanted) = template(&pieces);
         if wanted.is_empty() {
             let text = match pieces.first() {
                 Some(Piece::Text(text)) => text,
                 _ => "",
             };
             let text = self.text_expr(text, span);
-            return Ok(self.call(
-                word::FORMAT_ARGUMENTS,
-                Some(word::FROM_STR),
-                vec![text],
-                span,
-            ));
+            let made = self.call(word::FORMAT_ARGUMENTS, Some(from_str), vec![text], span);
+            self.formats.insert(made, kept);
+            return Ok(made);
         }
         let mut stmts = Vec::new();
         let direct = wanted.len() == values.len()
@@ -695,7 +748,7 @@ impl Lower<'_> {
         let list = self.add(ExprKind::Array(list), span);
         let list = self.super_let(list, &mut stmts, span);
         let list = self.add(ExprKind::Ref(false, list), span);
-        let bytes = Lit::Bytes(template(&pieces).into());
+        let bytes = Lit::Bytes(bytes.into());
         let bytes = self.add(ExprKind::Lit(bytes), span);
         let made = self.call(
             word::FORMAT_ARGUMENTS,
@@ -720,7 +773,100 @@ impl Lower<'_> {
             stmts,
             tail: Some(made),
         };
-        Ok(self.add(ExprKind::Block(block), span))
+        let made = self.add(ExprKind::Block(block), span);
+        self.formats.insert(made, kept);
+        Ok(made)
+    }
+
+    fn flatten(
+        &mut self,
+        pieces: Vec<Piece>,
+        mut values: Vec<ExprId>,
+    ) -> (Vec<Piece>, Vec<ExprId>) {
+        let mut done: Vec<Piece> = Vec::new();
+        let mut rest: VecDeque<_> = pieces.into();
+        while let Some(piece) = rest.pop_front() {
+            let (arg, with, is_plain) = match piece {
+                Piece::Value {
+                    arg,
+                    with,
+                    flags,
+                    width: None,
+                    precision: None,
+                } => (arg, with, flags == FILL | UNALIGNED),
+                Piece::Value { arg, with, .. } => (arg, with, false),
+                Piece::Text(text) => {
+                    match done.last_mut() {
+                        Some(Piece::Text(last)) => last.push_str(&text),
+                        _ => done.push(Piece::Text(text)),
+                    }
+                    continue;
+                }
+            };
+            let mut inner = values[arg];
+            while let ExprKind::Ref(_, next) = self.tree.exprs[inner as usize].kind {
+                inner = next;
+            }
+            let is_shown = matches!(with, "new_display" | "new_debug");
+            let once = uses(&done, arg) + uses(rest.make_contiguous(), arg);
+            if is_shown && once == 0 && self.formats.contains_key(&inner) {
+                let Formatted {
+                    pieces: mut inside,
+                    values: added,
+                } = self.formats.remove(&inner).unwrap();
+                shift(&mut inside, |index| index + arg);
+                let count = added.len();
+                let after = |index| {
+                    if index > arg {
+                        index + count - 1
+                    } else {
+                        index
+                    }
+                };
+                shift(&mut done, after);
+                shift(rest.make_contiguous(), after);
+                values.splice(arg..=arg, added);
+                for piece in inside.into_iter().rev() {
+                    rest.push_front(piece);
+                }
+                continue;
+            }
+            let text = match &self.tree.exprs[inner as usize].kind {
+                ExprKind::Lit(Lit::Str(text)) => {
+                    Some(self.session.interner.text(*text).to_string())
+                }
+                ExprKind::Lit(Lit::Int(value, suffix)) => {
+                    let most = match self.session.interner.text(*suffix) {
+                        "" | "i32" => i32::MAX as u128,
+                        "i8" => i8::MAX as u128,
+                        "i16" => i16::MAX as u128,
+                        "i64" | "isize" => i64::MAX as u128,
+                        "i128" => i128::MAX as u128,
+                        "u8" => u8::MAX as u128,
+                        "u16" => u16::MAX as u128,
+                        "u32" => u32::MAX as u128,
+                        "u64" | "usize" => u64::MAX as u128,
+                        "u128" => u128::MAX,
+                        _ => 0,
+                    };
+                    (*value <= most && most > 0).then(|| value.to_string())
+                }
+                _ => None,
+            };
+            match text {
+                Some(text) if with == "new_display" && is_plain => {
+                    rest.push_front(Piece::Text(text));
+                    if once == 0 {
+                        let after = |index| if index > arg { index - 1 } else { index };
+                        shift(&mut done, after);
+                        shift(rest.make_contiguous(), after);
+                        values.remove(arg);
+                    }
+                }
+                _ => done.push(piece),
+            }
+        }
+        (done, values)
     }
 
     pub fn assembly(&mut self, kind: AsmKind, parser: &mut Parser) -> Result<ExprKind, Error> {

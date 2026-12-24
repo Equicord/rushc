@@ -1,4 +1,5 @@
 use super::ast::{self, Constness, Fields, ItemKind, Polarity};
+use super::expand::Formatted;
 use super::hir::*;
 use super::lexer::{Error, Kind};
 use super::parser::Parser;
@@ -8,6 +9,7 @@ use super::resolve::{
 };
 use super::token::{Name, Symbol, Token, word};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::rc::Rc;
 
@@ -52,6 +54,7 @@ pub struct Lower<'a> {
     known: Vec<(Name, LocalId)>,
     generics: Generics,
     in_params: bool,
+    pub formats: HashMap<ExprId, Formatted>,
 }
 
 struct Piece<'s> {
@@ -219,6 +222,7 @@ impl<'a> Lower<'a> {
             known: Vec::new(),
             generics: Generics::default(),
             in_params: false,
+            formats: HashMap::new(),
         }
     }
 
