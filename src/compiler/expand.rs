@@ -707,6 +707,7 @@ impl Lower<'_> {
             ExprKind::Block(Block {
                 is_unsafe: true,
                 is_target: false,
+                module: self.module,
                 stmts: Vec::new(),
                 tail: Some(made),
             }),
@@ -715,6 +716,7 @@ impl Lower<'_> {
         let block = Block {
             is_unsafe: false,
             is_target: false,
+            module: self.module,
             stmts,
             tail: Some(made),
         };

@@ -1,4 +1,4 @@
-use super::ast::{self, BlockKind, Constness, Fields, ItemKind, Polarity};
+use super::ast::{self, Constness, Fields, ItemKind, Polarity};
 use super::hir::*;
 use super::lexer::{Error, Kind};
 use super::parser::Parser;
@@ -1335,6 +1335,7 @@ impl<'a> Lower<'a> {
     fn looped(
         &mut self,
         label: Option<Name>,
+        source: LoopSource,
         span: Span,
         work: impl FnOnce(&mut Self, ExprId) -> ExprId,
     ) -> ExprId {
@@ -1347,7 +1348,7 @@ impl<'a> Lower<'a> {
         let body = work(self, id);
         self.loops.pop();
         self.ribs.truncate(ribs);
-        self.tree.exprs[id as usize].kind = ExprKind::Loop(body);
+        self.tree.exprs[id as usize].kind = ExprKind::Loop(body, source);
         id
     }
 
@@ -1546,7 +1547,7 @@ impl<'a> Lower<'a> {
                 ExprKind::Error
             }
             ast::ExprKind::While(label, condition, body) => {
-                return self.looped(*label, span, |lower, id| {
+                return self.looped(*label, LoopSource::While, span, |lower, id| {
                     let condition = lower.condition(condition);
                     let then = lower.block_expr(body);
                     let stop = lower.add(ExprKind::Break(id, None), span);
@@ -1554,13 +1555,15 @@ impl<'a> Lower<'a> {
                 });
             }
             ast::ExprKind::Loop(label, body) => {
-                return self.looped(*label, span, |lower, _| lower.block_expr(body));
+                return self.looped(*label, LoopSource::Loop, span, |lower, _| {
+                    lower.block_expr(body)
+                });
             }
             ast::ExprKind::For(label, pat, iter, body) => {
                 let iter = self.expr(iter);
                 let iter = self.call(word::INTO_ITER, None, vec![iter], span);
                 let local = self.local(word::INTO_ITER, true, span);
-                let body = self.looped(*label, span, |lower, id| {
+                let body = self.looped(*label, LoopSource::For, span, |lower, id| {
                     let place = lower.local_expr(local, span);
                     let place = lower.add(ExprKind::Ref(true, place), span);
                     let next = lower.call(word::NEXT, None, vec![place], span);
@@ -1765,6 +1768,7 @@ impl<'a> Lower<'a> {
         let block = Block {
             is_unsafe: false,
             is_target: false,
+            module: self.module,
             stmts,
             tail: None,
         };
@@ -2133,12 +2137,13 @@ impl<'a> Lower<'a> {
             }
         }
         self.ribs.truncate(ribs);
-        self.module = module;
+        let inner = replace(&mut self.module, module);
         self.scope = scope;
         self.text = text;
         Block {
             is_unsafe,
             is_target,
+            module: inner,
             stmts: found,
             tail,
         }

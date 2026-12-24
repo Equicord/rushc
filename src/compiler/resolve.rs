@@ -55,6 +55,7 @@ pub struct Module {
     pub item: Option<ItemId>,
     pub is_block: bool,
     pub names: HashMap<(Space, Name), Entry>,
+    unnamed_traits: Vec<(ItemId, Reach)>,
     importers: Vec<(ModuleId, Reach)>,
 }
 
@@ -628,6 +629,7 @@ impl Session {
             item,
             is_block: false,
             names: HashMap::new(),
+            unnamed_traits: Vec::new(),
             importers: Vec::new(),
         });
         self.modules.len() as ModuleId - 1
@@ -829,7 +831,7 @@ impl Session {
         true
     }
 
-    fn sees(&self, module: ModuleId, reach: Reach) -> bool {
+    pub fn sees(&self, module: ModuleId, reach: Reach) -> bool {
         match reach {
             Reach::Public => true,
             Reach::Within(ancestor) => self.is_within(module, ancestor),
@@ -880,6 +882,60 @@ impl Session {
             self.define_glob(importer, module, space, name, entry, reach);
         }
         true
+    }
+
+    fn add_unnamed_trait(&mut self, module: ModuleId, id: ItemId, reach: Reach) {
+        let known = &self.modules[module as usize].unnamed_traits;
+        if known
+            .iter()
+            .any(|&(other, old)| other == id && self.narrower(old, reach) == reach)
+        {
+            return;
+        }
+        let data = &mut self.modules[module as usize];
+        data.unnamed_traits.push((id, reach));
+        for (importer, limit) in data.importers.clone() {
+            if self.sees(importer, reach) {
+                self.add_unnamed_trait(importer, id, self.narrower(limit, reach));
+            }
+        }
+    }
+
+    pub fn traits_in_scope(&self, module: ModuleId) -> Vec<ItemId> {
+        let prelude = self.crates[self.modules[module as usize].krate as usize].prelude;
+        let mut places = vec![module];
+        while self.modules[*places.last().unwrap() as usize].is_block {
+            places.push(
+                self.modules[*places.last().unwrap() as usize]
+                    .parent
+                    .unwrap(),
+            );
+        }
+        places.extend(prelude);
+        let mut found = Vec::new();
+        for place in places {
+            let place = &self.modules[place as usize];
+            for ((space, _), entry) in &place.names {
+                if *space == Space::Types
+                    && self.is_trait(entry.res)
+                    && self.sees(module, entry.reach)
+                {
+                    found.extend(match entry.res {
+                        Res::Module(id) => self.modules[id as usize].item,
+                        Res::Item(id) => Some(id),
+                        _ => None,
+                    });
+                }
+            }
+            for &(id, reach) in &place.unnamed_traits {
+                if self.sees(module, reach) {
+                    found.push(id);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     fn define_glob(
@@ -1854,6 +1910,11 @@ impl Session {
             for ((space, name), entry) in names {
                 self.define_glob(module, from, space, name, entry, reach);
             }
+            for (id, limit) in self.modules[from as usize].unnamed_traits.clone() {
+                if self.sees(module, limit) {
+                    self.add_unnamed_trait(module, id, self.narrower(reach, limit));
+                }
+            }
             return true;
         };
         let mut changed = false;
@@ -1888,6 +1949,12 @@ impl Session {
                         }
                     } else {
                         changed |= !found;
+                        if let Res::Module(id) = res
+                            && self.is_trait(res)
+                            && let Some(id) = self.modules[id as usize].item
+                        {
+                            self.add_unnamed_trait(module, id, entry.reach);
+                        }
                     }
                 }
                 Err(Miss::Never(problem)) => self.imports[index].problem = Some(problem),

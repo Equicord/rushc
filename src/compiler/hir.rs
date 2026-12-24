@@ -1,6 +1,6 @@
-pub use super::ast::{Binary, Unary};
-use super::ast::{BlockKind, Constness, Polarity};
-use super::resolve::{ItemId, Reach, Res};
+pub use super::ast::{Binary, BlockKind, Unary};
+use super::ast::{Constness, Polarity};
+use super::resolve::{ItemId, ModuleId, Reach, Res};
 use super::token::Symbol;
 use std::rc::Rc;
 
@@ -240,6 +240,13 @@ pub enum MatchSource {
     Try,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopSource {
+    Loop,
+    While,
+    For,
+}
+
 #[derive(Debug)]
 pub enum ExprKind {
     Lit(Lit),
@@ -265,7 +272,7 @@ pub enum ExprKind {
     Coroutine(BlockKind, ExprId),
     If(ExprId, ExprId, Option<ExprId>),
     Let(PatId, ExprId),
-    Loop(ExprId),
+    Loop(ExprId, LoopSource),
     Match(ExprId, Vec<Arm>, MatchSource),
     Closure(Box<Closure>),
     Return(Option<ExprId>),
@@ -295,6 +302,7 @@ pub enum Rest {
 pub struct Block {
     pub is_unsafe: bool,
     pub is_target: bool,
+    pub module: ModuleId,
     pub stmts: Vec<Stmt>,
     pub tail: Option<ExprId>,
 }
