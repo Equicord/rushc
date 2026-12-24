@@ -369,6 +369,7 @@ fn main() {
     compile
         .current_dir(&dir)
         .env("RUSTC", dir.join("missing-rustc"))
+        .env("RUSHC_TIMINGS", "1")
         .args(["native", "--manifest-path", "Cargo.toml"]);
     let target = dir.join("target/rushc-native");
     for n in [23, 42] {
@@ -434,6 +435,8 @@ fn main() -> i32 {{
         if n == 42 {
             let log = String::from_utf8_lossy(&output.stderr);
             assert!(log.contains(&format!("Fresh {dll}")), "{log}");
+            assert!(log.contains("resolved crates for test-app"), "{log}");
+            assert!(!log.contains("Compiling test-app build script"), "{log}");
         }
         let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(Command::new(exe).status().unwrap().code(), Some(n));
@@ -444,11 +447,113 @@ fn main() -> i32 {{
         output.status.success() && !log.contains("Compiling"),
         "{log}"
     );
+    assert!(log.contains("Finished native build"), "{log}");
+    let lock = fs::File::open(target.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && log.contains("another build is using"),
+        "{log}"
+    );
+    drop(lock);
     fs::write(dir.join("math/src/delta"), [1]).unwrap();
     let output = compile.output().unwrap();
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && !log.contains("Fresh"), "{log}");
     let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
-    assert_eq!(Command::new(exe).status().unwrap().code(), Some(43));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(43));
+    fs::write(
+        dir.join("math/src/lib.rs"),
+        "pub fn sum(a: i32, b: i32) -> i32 { a + b + 2 }",
+    )
+    .unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !log.contains("Reused"), "{log}");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(44));
+    fs::write(dir.join("src/main.rs"), "fn main() { let x: i32 = false; }").unwrap();
+    let output = compile.output().unwrap();
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("expected i32"), "{log}");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(44));
+    fs::write(dir.join("src/main.rs"), "fn main() -> i32 { 45 }").unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && log.contains("Reused"), "{log}");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(45));
+    for entry in fs::read_dir(&target).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("frontend-") {
+            fs::write(entry.path(), b"broken cache").unwrap();
+        }
+    }
+    fs::write(dir.join("src/main.rs"), "fn main() -> i32 { 46 }").unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !log.contains("Reused"), "{log}");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(46));
+    fs::write(
+        dir.join("build.rs"),
+        r#"fn main() { println!("cargo:rustc-env=TEST_VALUE=changed"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        r#"fn main() -> i32 { env!("TEST_VALUE").len() as i32 }"#,
+    )
+    .unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !log.contains("Reused"), "{log}");
+    assert_eq!(Command::new(exe).status().unwrap().code(), Some(7));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
+fn native_rebinds_cached_calls() {
+    let dir = std::env::temp_dir().join(format!("rushc-rebind-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='rebind'\nversion='0.0.1'\nedition='2024'",
+    )
+    .unwrap();
+    let exe = dir.join(format!(
+        "target/rushc-native/rebind{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    for (call, result) in [("one", 1), ("two", 2)] {
+        fs::write(
+            dir.join("src/main.rs"),
+            format!(
+                r#"
+#[unsafe(no_mangle)]
+pub fn one() -> i32 {{ 1 }}
+#[unsafe(no_mangle)]
+pub fn two() -> i32 {{ 2 }}
+fn main() -> i32 {{ {call}() }}
+"#
+            ),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rushc"))
+            .current_dir(&dir)
+            .env("RUSTC", dir.join("missing-rustc"))
+            .env("RUSHC_TIMINGS", "1")
+            .args(["native", "--manifest-path", "Cargo.toml", "--offline"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        if result == 2 {
+            assert!(log.contains("resolved crates for rebind"), "{log}");
+            assert!(log.contains("Functions: 0 compiled"), "{log}");
+        }
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(result));
+    }
     fs::remove_dir_all(dir).unwrap();
 }

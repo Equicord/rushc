@@ -9,13 +9,13 @@ pub type PatId = u32;
 pub type TypeId = u32;
 pub type LocalId = u32;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub at: u32,
     pub mark: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Tree {
     pub exprs: Vec<Expr>,
     pub pats: Vec<Pat>,
@@ -23,7 +23,7 @@ pub struct Tree {
     pub locals: Vec<Local>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lifetime {
     Param(u32),
     Bound(u32, u32),
@@ -32,7 +32,7 @@ pub enum Lifetime {
     ObjectDefault,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Def(Res),
     SelfType(ItemId),
@@ -43,7 +43,7 @@ pub enum Target {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Path {
     pub target: Target,
     pub qself: Option<TypeId>,
@@ -52,47 +52,47 @@ pub struct Path {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub name: Symbol,
     pub args: Option<Box<Args>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Args {
     pub args: Vec<Arg>,
     pub constraints: Vec<Constraint>,
     pub parenthesized: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Arg {
     Lifetime(Lifetime),
     Type(TypeId),
     Const(ExprId),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Constraint {
     pub name: Symbol,
     pub args: Option<Box<Args>>,
     pub kind: ConstraintKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum ConstraintKind {
     Type(TypeId),
     Const(ExprId),
     Bounds(Vec<Bound>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Type {
     pub kind: TypeKind,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum TypeKind {
     Path(Path),
     Ref(Lifetime, bool, TypeId),
@@ -111,7 +111,7 @@ pub enum TypeKind {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct FnPtr {
     pub lifetimes: u32,
     pub is_unsafe: bool,
@@ -121,14 +121,14 @@ pub struct FnPtr {
     pub output: Option<TypeId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Bound {
     Lifetime(Lifetime),
     Trait(TraitBound),
     Use(Vec<Symbol>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct TraitBound {
     pub lifetimes: u32,
     pub constness: Constness,
@@ -136,7 +136,7 @@ pub struct TraitBound {
     pub path: Path,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Generics {
     pub parent: Option<ItemId>,
     pub first: u32,
@@ -144,14 +144,14 @@ pub struct Generics {
     pub clauses: Vec<Clause>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct GenericParam {
     pub name: Symbol,
     pub kind: GenericKind,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum GenericKind {
     Lifetime,
     Type {
@@ -164,7 +164,7 @@ pub enum GenericKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Clause {
     Lifetime(Lifetime, Vec<Lifetime>),
     Type {
@@ -174,27 +174,27 @@ pub enum Clause {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Local {
     pub name: Symbol,
     pub mutable: bool,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Pat {
     pub kind: PatKind,
     pub span: Span,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BindMode {
     Move,
     Ref,
     RefMut,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PatKind {
     Wild,
     Never,
@@ -215,13 +215,13 @@ pub enum PatKind {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Lit {
     Int(u128, Symbol),
     Float(Symbol, Symbol),
@@ -233,21 +233,21 @@ pub enum Lit {
     Bool(bool),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MatchSource {
     Match,
     For,
     Try,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LoopSource {
     Loop,
     While,
     For,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum ExprKind {
     Lit(Lit),
     Path(Path),
@@ -291,14 +291,14 @@ pub enum ExprKind {
     Error,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Rest {
     None,
     Defaults,
     Base(ExprId),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub is_unsafe: bool,
     pub is_target: bool,
@@ -307,14 +307,14 @@ pub struct Block {
     pub tail: Option<ExprId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Stmt {
     Let(Let),
     Expr(ExprId),
     Semi(ExprId),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Let {
     pub is_super: bool,
     pub pat: PatId,
@@ -323,14 +323,14 @@ pub struct Let {
     pub otherwise: Option<ExprId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Arm {
     pub pat: PatId,
     pub guard: Option<ExprId>,
     pub body: Option<ExprId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Closure {
     pub lifetimes: u32,
     pub is_static: bool,
@@ -342,14 +342,14 @@ pub struct Closure {
     pub body: ExprId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AsmKind {
     Inline,
     Naked,
     Global,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Asm {
     pub kind: AsmKind,
     pub template: Vec<String>,
@@ -358,13 +358,13 @@ pub struct Asm {
     pub clobbers: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reg {
     Class(Symbol),
     Named(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Operand {
     In(Reg, ExprId),
     Out(Reg, bool, Option<ExprId>),
@@ -416,7 +416,7 @@ pub struct Variant {
     pub value: Option<ExprId>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Body {
     pub tree: Tree,
     pub params: Vec<PatId>,

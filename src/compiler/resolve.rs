@@ -15,7 +15,7 @@ pub type CrateId = u32;
 pub type ScopeId = u32;
 pub type BufferId = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Space {
     Types,
     Values,
@@ -24,7 +24,7 @@ pub enum Space {
 
 const SPACES: [Space; 3] = [Space::Types, Space::Values, Space::Macros];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Res {
     Module(ModuleId),
     Item(ItemId),
@@ -34,13 +34,13 @@ pub enum Res {
     Primitive(Symbol),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reach {
     Public,
     Within(ModuleId),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub res: Res,
     pub reach: Reach,
@@ -48,6 +48,7 @@ pub struct Entry {
     ambiguous: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Module {
     pub parent: Option<ModuleId>,
     pub krate: CrateId,
@@ -59,6 +60,7 @@ pub struct Module {
     importers: Vec<(ModuleId, Reach)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ItemData {
     pub item: Rc<Item>,
     pub metas: Vec<Range>,
@@ -70,6 +72,7 @@ pub struct ItemData {
     pub inner: Option<ModuleId>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct MacroData {
     name: Symbol,
     krate: CrateId,
@@ -82,6 +85,7 @@ struct MacroData {
     reach: Reach,
     local_inner: bool,
     builtin: Option<Symbol>,
+    #[serde(skip)]
     rules: Option<Rc<Macro>>,
 }
 
@@ -92,6 +96,7 @@ pub fn input_hash(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Crate {
     pub inputs: HashMap<PathBuf, Option<u64>>,
     pub name: Symbol,
@@ -110,6 +115,7 @@ pub struct Crate {
 
 pub type Cfg = HashSet<(Symbol, Option<Symbol>)>;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Scope {
     Root,
     Macro(ScopeId, Symbol, MacroId),
@@ -165,6 +171,7 @@ struct Derive {
     place: Place,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Expansion {
     pub id: MacroId,
     pub at: u32,
@@ -173,6 +180,7 @@ pub struct Expansion {
     local_inner: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct File {
     base: u32,
     path: PathBuf,
@@ -192,6 +200,7 @@ pub struct Site {
     pub at: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Assembly {
     pub module: ModuleId,
     pub scope: ScopeId,
@@ -203,7 +212,7 @@ pub enum Miss {
     Never(&'static str),
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub interner: Interner,
     pub marks: Marks,
@@ -216,12 +225,16 @@ pub struct Session {
     macros: Vec<MacroData>,
     scopes: Vec<Scope>,
     slots: Vec<Option<ScopeId>>,
+    #[serde(skip)]
     imports: Vec<Import>,
+    #[serde(skip)]
     calls: Vec<Call>,
+    #[serde(skip)]
     derives: Vec<Derive>,
     pub lang: HashMap<Symbol, Res>,
     pub assemblies: Vec<Assembly>,
     pub bodies: HashMap<ItemId, Option<Rc<super::hir::Body>>>,
+    #[serde(skip)]
     pub problems: Vec<Problem>,
     fallback: bool,
 }

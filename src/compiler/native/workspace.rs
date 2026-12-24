@@ -2,6 +2,7 @@ use super::{Options, Program, Session, Solver, Target, codegen, diagnostics, lin
 use crate::compiler::ast::ItemKind;
 use crate::compiler::object::Os;
 use crate::compiler::resolve::{CrateId, input_hash};
+use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::env::{self, consts};
@@ -122,6 +123,7 @@ struct Dependency {
 }
 
 pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
+    let started = std::time::Instant::now();
     if args.iter().any(|a| {
         !matches!(a.as_str(), "--locked" | "--offline" | "--frozen") && !a.starts_with("--package=")
     }) {
@@ -157,6 +159,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
     if !args.iter().any(|a| a.starts_with("--package=")) {
         cargo.arg("--workspace");
     }
+    eprintln!("    Planning native build");
     let result = cargo
         .arg("--target-dir")
         .arg(out.join("plan"))
@@ -260,25 +263,26 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
     }
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let lock = fs::File::create(out.join(".lock")).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(format!("another build is using {}", out.display()));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+    }
     std::thread::Builder::new()
         .stack_size(128 << 20)
-        .spawn(move || {
+        .spawn(move || -> Result<(), String> {
             let mut graph = Graph {
-                session: Session::new(),
+                frontend: Frontend::default(),
+                root: 0,
+                restored: false,
                 target,
                 cfg,
                 out,
                 triple,
                 units: plan.units,
                 packages,
-                loaded: HashMap::new(),
-                library: Vec::new(),
-                links: HashMap::new(),
-                search: Vec::new(),
-                metadata: HashMap::new(),
-                scripts: HashMap::new(),
-                roots: HashMap::new(),
                 stamp: hash.finish(),
             };
             let mut targets = Vec::new();
@@ -307,7 +311,8 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 let record = graph.out.join(format!("{name}.inputs"));
                 if let Ok(bytes) = fs::read(&record)
                     && let Ok(inputs) = serde_json::from_slice::<Inputs>(&bytes)
-                    && inputs.current(&graph, &dest)
+                    && inputs.files.contains_key(&dest)
+                    && inputs.current(&graph)
                 {
                     eprintln!("       Fresh {name}");
                     continue;
@@ -315,7 +320,22 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 if record.exists() {
                     fs::remove_file(&record).map_err(|e| e.to_string())?;
                 }
-                if graph.library.is_empty() {
+                eprintln!("     Loading {name}");
+                let start = std::time::Instant::now();
+                graph.root = index;
+                graph.frontend = Frontend::default();
+                graph.restored = false;
+                if let Some(cached) = graph.restore() {
+                    graph.frontend = cached;
+                    graph.restored = true;
+                    if env::var_os("RUSHC_TIMINGS").is_some() {
+                        eprintln!(
+                            "   Reused {} resolved crates for {name}",
+                            graph.frontend.loaded.len()
+                        );
+                    }
+                } else {
+                    graph.frontend.session = Session::new();
                     for lib in ["core", "alloc", "std", "proc_macro"] {
                         if let Some(i) = graph
                             .units
@@ -323,34 +343,50 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                             .position(|u| u.is_std && u.target.name == lib)
                         {
                             let id = graph.load(i)?;
-                            graph.library.push((lib.to_owned(), id, false));
+                            graph.frontend.library.push((lib.to_owned(), id, false));
                         }
                     }
                 }
                 let id = graph.load(index)?;
+                if env::var_os("RUSHC_TIMINGS").is_some() {
+                    eprintln!("   Loaded {name} in {:.3}s", start.elapsed().as_secs_f64());
+                }
                 eprintln!("   Compiling {name} with rushc");
                 graph.emit(id, dest.clone(), shared)?;
-                if let Some(inputs) = graph.inputs(index, &dest)
+                if let Some(inputs) = graph.inputs(Some(&dest))
                     && let Ok(bytes) = serde_json::to_vec(&inputs)
                 {
                     fs::write(record, bytes).map_err(|e| e.to_string())?;
                 }
             }
-            Ok(true)
+            Ok(())
         })
         .map_err(|e| e.to_string())?
         .join()
-        .map_err(|_| "internal error compiling workspace")?
+        .map_err(|_| "internal error compiling workspace")??;
+    eprintln!(
+        "    Finished native build in {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(true)
 }
 
 struct Graph {
-    session: Session,
+    frontend: Frontend,
+    root: usize,
+    restored: bool,
     target: Target,
     cfg: Vec<String>,
     out: PathBuf,
     triple: &'static str,
     units: Vec<Unit>,
     packages: HashMap<String, HashMap<String, String>>,
+    stamp: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Frontend {
+    session: Session,
     loaded: HashMap<usize, CrateId>,
     library: Vec<(String, CrateId, bool)>,
     links: HashMap<CrateId, BTreeSet<String>>,
@@ -358,7 +394,6 @@ struct Graph {
     metadata: HashMap<usize, Vec<(String, String)>>,
     scripts: HashMap<usize, String>,
     roots: HashMap<usize, PathBuf>,
-    stamp: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -369,9 +404,8 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn current(&self, graph: &Graph, dest: &Path) -> bool {
+    fn current(&self, graph: &Graph) -> bool {
         self.stamp == graph.stamp
-            && self.files.contains_key(dest)
             && self
                 .scripts
                 .iter()
@@ -384,10 +418,38 @@ impl Inputs {
 }
 
 impl Graph {
-    fn inputs(&self, index: usize, dest: &Path) -> Option<Inputs> {
+    fn restore(&self) -> Option<Frontend> {
+        let file = self.out.join(format!("frontend-{}", self.root));
+        let bytes = fs::read(file).ok()?;
+        let (header, mut data) = bytes.split_at_checked(8)?;
+        if header != (input_hash(data) ^ self.stamp).to_le_bytes() {
+            return None;
+        }
+        let inputs: Inputs = bincode::options().deserialize_from(&mut data).ok()?;
+        if !inputs.current(self) {
+            return None;
+        }
+        bincode::options().deserialize(data).ok()
+    }
+
+    fn save_frontend(&self, script: Option<&Path>) -> Result<(), String> {
+        let Some(inputs) = self.inputs(script) else {
+            return Ok(());
+        };
+        let mut bytes = vec![0; 8];
+        bincode::options()
+            .serialize_into(&mut bytes, &(inputs, &self.frontend))
+            .map_err(|e| e.to_string())?;
+        let check = input_hash(&bytes[8..]) ^ self.stamp;
+        bytes[..8].copy_from_slice(&check.to_le_bytes());
+        fs::write(self.out.join(format!("frontend-{}", self.root)), bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn inputs(&self, dest: Option<&Path>) -> Option<Inputs> {
         let mut files = HashMap::new();
         let mut scripts = Vec::new();
-        let mut pending = vec![index];
+        let mut pending = vec![self.root];
         pending.extend(
             self.units
                 .iter()
@@ -401,11 +463,11 @@ impl Graph {
             }
             let unit = &self.units[i];
             pending.extend(unit.dependencies.iter().map(|dep| dep.index));
-            if let Some(&id) = self.loaded.get(&i) {
-                files.extend(self.session.crates[id as usize].inputs.clone());
+            if let Some(&id) = self.frontend.loaded.get(&i) {
+                files.extend(self.frontend.session.crates[id as usize].inputs.clone());
             }
-            if let Some(text) = self.scripts.get(&i) {
-                let root = &self.roots[&i];
+            if let Some(text) = self.frontend.scripts.get(&i) {
+                let root = &self.frontend.roots[&i];
                 if !unit.pkg_id.starts_with("registry+")
                     && !text.lines().any(|line| {
                         line.strip_prefix("cargo:")
@@ -417,7 +479,9 @@ impl Graph {
                 scripts.push((root.clone(), text.clone(), self.script_stamp(root, text)));
             }
         }
-        files.insert(dest.to_owned(), Some(input_hash(&fs::read(dest).ok()?)));
+        if let Some(dest) = dest {
+            files.insert(dest.to_owned(), Some(input_hash(&fs::read(dest).ok()?)));
+        }
         Some(Inputs {
             stamp: self.stamp,
             files,
@@ -470,7 +534,9 @@ impl Graph {
     }
 
     fn emit(&mut self, id: CrateId, dest: PathBuf, shared: bool) -> Result<(), String> {
-        let mut program = Program::new(Solver::new(&mut self.session), id);
+        let start = std::time::Instant::now();
+        let mut program = Program::new(Solver::new(&mut self.frontend.session), id);
+        let indexed = start.elapsed();
         program.checked.insert(id);
         let mut output = codegen::generate(
             &mut program,
@@ -483,15 +549,26 @@ impl Graph {
                 .then(|| (dest.with_added_extension("code"), self.stamp)),
         )
         .map_err(|e| format!("{}: {e}", dest.display()))?;
-        output.libraries.extend(self.links[&id].iter().cloned());
-        if !link_object(output, dest, shared, &self.search)? {
+        output
+            .libraries
+            .extend(self.frontend.links[&id].iter().cloned());
+        let emitted = start.elapsed();
+        if !link_object(output, dest, shared, &self.frontend.search)? {
             return Err("native link failed".into());
+        }
+        if env::var_os("RUSHC_TIMINGS").is_some() {
+            eprintln!(
+                "   Index {:.3}s, generate {:.3}s, link {:.3}s",
+                indexed.as_secs_f64(),
+                (emitted - indexed).as_secs_f64(),
+                (start.elapsed() - emitted).as_secs_f64()
+            );
         }
         Ok(())
     }
 
     fn load(&mut self, index: usize) -> Result<CrateId, String> {
-        if let Some(&id) = self.loaded.get(&index) {
+        if let Some(&id) = self.frontend.loaded.get(&index) {
             return Ok(id);
         }
         let unit = &self.units[index];
@@ -577,7 +654,7 @@ impl Graph {
             externs.push((name, id, prelude));
         }
         if !is_std {
-            for dep in &self.library {
+            for dep in &self.frontend.library {
                 if !externs.iter().any(|d| d.0 == dep.0) {
                     externs.push(dep.clone());
                 }
@@ -601,20 +678,22 @@ impl Graph {
                         .env
                         .insert("STD_ENV_ARCH".into(), consts::ARCH.into());
                 }
-                _ => self.build_script(run, script, &root, &mut options)?,
+                _ => self.build_script(run, script, &root, &mut options, index == self.root)?,
             }
+        } else if index == self.root && !self.restored {
+            self.save_frontend(None)?;
         }
-        let start = self.session.items.len();
-        let id = self.session.load(&options, &self.cfg, &externs);
+        let start = self.frontend.session.items.len();
+        let id = self.frontend.session.load(&options, &self.cfg, &externs);
         let mut links = options.links.iter().cloned().collect::<BTreeSet<_>>();
-        for data in &self.session.items[start..] {
+        for data in &self.frontend.session.items[start..] {
             if !matches!(data.item.kind, ItemKind::Extern(..)) {
                 continue;
             }
-            let tokens = &self.session.buffers[data.buffer as usize];
+            let tokens = &self.frontend.session.buffers[data.buffer as usize];
             for meta in &data.metas {
                 let attr = &tokens[meta.start as usize..meta.end as usize];
-                let text = |i: usize| self.session.interner.text(attr[i].symbol);
+                let text = |i: usize| self.frontend.session.interner.text(attr[i].symbol);
                 if text(0) != "link" {
                     continue;
                 }
@@ -624,11 +703,11 @@ impl Graph {
             }
         }
         for (_, dep, _) in &externs {
-            links.extend(self.links[dep].iter().cloned());
+            links.extend(self.frontend.links[dep].iter().cloned());
         }
-        self.links.insert(id, links);
-        diagnostics(&self.session).map_err(|e| format!("{}: {e}", options.name))?;
-        self.loaded.insert(index, id);
+        self.frontend.links.insert(id, links);
+        diagnostics(&self.frontend.session).map_err(|e| format!("{}: {e}", options.name))?;
+        self.frontend.loaded.insert(index, id);
         Ok(id)
     }
 
@@ -638,6 +717,7 @@ impl Graph {
         index: usize,
         root: &Path,
         options: &mut Options,
+        target_script: bool,
     ) -> Result<(), String> {
         let package = &options.env["CARGO_PKG_NAME"];
         let out = self.out.join("build").join(format!("{package}-{run}"));
@@ -645,7 +725,7 @@ impl Graph {
         let stamp = out.join("rushc-stamp");
         let cache = out.join("rushc-output");
         let registry = self.units[run].pkg_id.starts_with("registry+");
-        let text = if let Some(output) = self.scripts.get(&run) {
+        let text = if let Some(output) = self.frontend.scripts.get(&run) {
             output.clone()
         } else if registry
             && let Ok(text) = fs::read_to_string(&cache)
@@ -656,13 +736,22 @@ impl Graph {
             if stamp.exists() {
                 fs::remove_file(&stamp).map_err(|e| e.to_string())?;
             }
-            let exe = out.join(format!("build-script{}", consts::EXE_SUFFIX));
-            eprintln!("   Compiling {package} build script with rushc");
-            let id = self.load(index)?;
-            self.emit(id, exe.clone(), false)?;
+            let exe = if target_script {
+                out.join(format!("build-script-{}{}", self.root, consts::EXE_SUFFIX))
+            } else {
+                out.join(format!("build-script{}", consts::EXE_SUFFIX))
+            };
+            if !target_script || !self.restored {
+                eprintln!("   Compiling {package} build script with rushc");
+                let id = self.load(index)?;
+                self.emit(id, exe.clone(), false)?;
+                if target_script {
+                    self.save_frontend(Some(&exe))?;
+                }
+            }
             let mut cmd = Command::new(&exe);
             for dep in &self.units[run].dependencies {
-                if let Some(data) = self.metadata.get(&dep.index) {
+                if let Some(data) = self.frontend.metadata.get(&dep.index) {
                     cmd.envs(data.iter().map(|(k, v)| (k, v)));
                 }
             }
@@ -738,7 +827,7 @@ impl Graph {
             match key {
                 "rustc-cfg" => options.cfg.push(value.into()),
                 "rustc-link-lib" => options.links.push(value.into()),
-                "rustc-link-search" => self.search.push(value.into()),
+                "rustc-link-search" => self.frontend.search.push(value.into()),
                 "rustc-env" => {
                     if let Some((k, v)) = value.split_once('=') {
                         options.env.insert(k.into(), v.into());
@@ -772,9 +861,9 @@ impl Graph {
             fs::write(cache, &text).map_err(|e| e.to_string())?;
             fs::write(stamp, self.script_stamp(root, &text)).map_err(|e| e.to_string())?;
         }
-        self.metadata.insert(run, metadata);
-        self.roots.insert(run, root.to_owned());
-        self.scripts.insert(run, text);
+        self.frontend.metadata.insert(run, metadata);
+        self.frontend.roots.insert(run, root.to_owned());
+        self.frontend.scripts.insert(run, text);
         Ok(())
     }
 }

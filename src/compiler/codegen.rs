@@ -959,6 +959,9 @@ pub fn generate(
     let mut backend = backend::Backend::new(target, cache)?;
     let mut failures = Vec::new();
     let mut compiled_count = 0;
+    let timing = std::env::var_os("RUSHC_TIMINGS").is_some();
+    let mut frontend = std::time::Duration::ZERO;
+    let mut lowering = std::time::Duration::ZERO;
     while let Some((source, args)) = module.pending.pop() {
         let result = (|| -> Result<()> {
             let symbol = module.symbols[&(source, args)];
@@ -1186,7 +1189,11 @@ pub fn generate(
                 }
                 _ => return Err("unsupported function source".into()),
             };
+            let start = timing.then(std::time::Instant::now);
             let body = adapter.or_else(|| module.program.ready(source));
+            if let Some(start) = start {
+                frontend += start.elapsed();
+            }
             diagnostics(module.program.solver.types.session)?;
             let body = body.ok_or_else(|| format!("cannot build {name}"))?;
             if let Some(End::Asm(asm)) = body.blocks.first().map(|block| &block.end)
@@ -1264,7 +1271,11 @@ pub fn generate(
                     frame: FrameUse::Normal,
                 },
             };
+            let start = timing.then(std::time::Instant::now);
             lower.build().map_err(|e| format!("{name}: {e}"))?;
+            if let Some(start) = start {
+                lowering += start.elapsed();
+            }
             let function = lower.function;
             diagnostics(module.program.solver.types.session)?;
             function.check().map_err(|e| format!("{name}: {e}"))?;
@@ -1281,6 +1292,13 @@ pub fn generate(
         }
     }
     backend.finish(&mut module.unit)?;
+    if timing {
+        eprintln!(
+            "   Function bodies {:.3}s, lowering {:.3}s",
+            frontend.as_secs_f64(),
+            lowering.as_secs_f64()
+        );
+    }
     if !failures.is_empty() {
         eprintln!(
             "emitted {compiled_count} functions, {} failures",

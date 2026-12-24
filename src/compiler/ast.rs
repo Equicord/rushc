@@ -1,19 +1,19 @@
 use super::lexer::Kind;
 use super::token::{Name, Symbol};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Range {
     pub start: u32,
     pub end: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Attr {
     pub inner: bool,
     pub tokens: Range,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Path {
     pub global: bool,
     pub qself: Option<Box<QSelf>>,
@@ -21,27 +21,27 @@ pub struct Path {
     pub at: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct QSelf {
     pub ty: Type,
     pub trait_segments: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub name: Name,
     pub at: u32,
     pub args: Option<Box<Args>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Args {
     Angle(Vec<Arg>),
     Paren(Vec<Type>, Option<Type>),
     ReturnTypeNotation,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Arg {
     Lifetime(Name),
     Type(Type),
@@ -50,26 +50,26 @@ pub enum Arg {
     Bound(Segment, Vec<Bound>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Term {
     Type(Type),
     Const(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MacroCall {
     pub path: Path,
     pub delimiter: u8,
     pub body: Range,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Type {
     pub kind: Box<TypeKind>,
     pub at: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TypeKind {
     Path(Path),
     Ref(Option<Name>, bool, Type),
@@ -88,7 +88,7 @@ pub enum TypeKind {
     Macro(MacroCall),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FnPtr {
     pub lifetimes: Vec<GenericParam>,
     pub is_unsafe: bool,
@@ -98,14 +98,14 @@ pub struct FnPtr {
     pub output: Option<Type>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Bound {
     Lifetime(Name),
     Trait(Box<TraitBound>),
     Use(Vec<Name>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TraitBound {
     pub lifetimes: Vec<GenericParam>,
     pub constness: Constness,
@@ -114,21 +114,21 @@ pub struct TraitBound {
     pub path: Path,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Constness {
     No,
     Always,
     Maybe,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Polarity {
     Positive,
     Maybe,
     Negative,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GenericParam {
     pub attrs: Vec<Attr>,
     pub name: Name,
@@ -136,33 +136,33 @@ pub struct GenericParam {
     pub span: Range,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum GenericKind {
     Lifetime(Vec<Bound>),
     Type(Vec<Bound>, Option<Type>),
     Const(Type, Option<Expr>),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Generics {
     pub params: Vec<GenericParam>,
     pub clauses: Vec<Clause>,
     pub clause_span: Range,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Clause {
     Lifetime(Name, Vec<Bound>),
     Type(Vec<GenericParam>, Type, Vec<Bound>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Pat {
     pub kind: Box<PatKind>,
     pub at: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum PatKind {
     Wild,
     Rest,
@@ -189,20 +189,20 @@ pub enum PatKind {
     Macro(MacroCall),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FieldPat {
     pub attrs: Vec<Attr>,
     pub name: Name,
     pub pat: Pat,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Expr {
     pub kind: Box<ExprKind>,
     pub at: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Binary {
     Or,
     And,
@@ -224,14 +224,14 @@ pub enum Binary {
     Rem,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Unary {
     Not,
     Neg,
     Deref,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BlockKind {
     Plain,
     Unsafe,
@@ -241,7 +241,7 @@ pub enum BlockKind {
     Try,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ExprKind {
     Lit(Kind, Symbol),
     Path(Path),
@@ -286,21 +286,21 @@ pub enum ExprKind {
     Attributed(Vec<Attr>, Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Rest {
     None,
     Defaults,
     Base(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FieldExpr {
     pub attrs: Vec<Attr>,
     pub name: Name,
     pub value: Option<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Arm {
     pub attrs: Vec<Attr>,
     pub pat: Pat,
@@ -308,7 +308,7 @@ pub struct Arm {
     pub body: Option<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Closure {
     pub lifetimes: Vec<GenericParam>,
     pub is_const: bool,
@@ -322,14 +322,14 @@ pub struct Closure {
     pub body: Expr,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub attrs: Vec<Attr>,
     pub stmts: Vec<Stmt>,
     pub at: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Stmt {
     Let(Box<Let>),
     Item(Box<Item>),
@@ -337,7 +337,7 @@ pub enum Stmt {
     Semi(Expr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Let {
     pub is_super: bool,
     pub attrs: Vec<Attr>,
@@ -347,14 +347,14 @@ pub struct Let {
     pub otherwise: Option<Block>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Vis {
     Private,
     Public,
     In(Path),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
@@ -364,7 +364,7 @@ pub struct Item {
     pub at: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ItemKind {
     ExternCrate(Name),
     Use(UseTree),
@@ -397,21 +397,21 @@ pub enum ItemKind {
     Macro(MacroCall),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UseTree {
     pub global: bool,
     pub prefix: Vec<Name>,
     pub kind: UseKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum UseKind {
     Single(Option<Name>),
     Glob,
     Group(Vec<UseTree>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Fn {
     pub is_const: bool,
     pub is_async: bool,
@@ -428,7 +428,7 @@ pub struct Fn {
     pub body: Option<Block>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Receiver {
     pub attrs: Vec<Attr>,
     pub name: Name,
@@ -439,14 +439,14 @@ pub struct Receiver {
     pub ty: Option<Type>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     pub attrs: Vec<Attr>,
     pub pat: Option<Pat>,
     pub ty: Type,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Variant {
     pub attrs: Vec<Attr>,
     pub name: Name,
@@ -454,14 +454,14 @@ pub struct Variant {
     pub value: Option<Expr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Fields {
     Unit,
     Tuple(Vec<Field>),
     Named(Vec<Field>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Field {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
@@ -471,7 +471,7 @@ pub struct Field {
     pub span: Range,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Trait {
     pub is_unsafe: bool,
     pub is_auto: bool,
@@ -481,7 +481,7 @@ pub struct Trait {
     pub items: Vec<Item>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Impl {
     pub is_unsafe: bool,
     pub is_const: bool,
@@ -492,7 +492,7 @@ pub struct Impl {
     pub items: Vec<Item>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AsmPart {
     Template(Range),
     Operand(Option<Name>, AsmOperand),
@@ -500,7 +500,7 @@ pub enum AsmPart {
     Clobbers(Vec<Range>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AsmOperand {
     Register {
         direction: Symbol,

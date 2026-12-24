@@ -33,7 +33,9 @@ Use a parameterless `fn main()` for an executable, or export functions with `#[u
 
 For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path Cargo.toml --locked`. Add `--package=NAME` to select one package. Outputs go in `target/rushc-native` beside the manifest. Windows raw DLL imports require `llvm-dlltool`.
 
-Native workspace builds skip unchanged targets and reuse machine code for unchanged functions when recompiling a target. Set `RUSHC_TIMINGS=1` to print compiled and reused function counts. Removing `target/rushc-native` clears the native cache.
+Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse parsed and resolved dependencies, the compiled build script and machine code for unchanged functions. It reruns the target's build script and checks the target again. A changed dependency invalidates the target's whole dependency snapshot.
+
+Set `RUSHC_TIMINGS=1` to print stage timings and reuse counts. Dependency snapshots can take hundreds of MiB per target. Removing `target/rushc-native` clears the native cache.
 
 Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answers Cargo's compiler queries, builds and runs build scripts, and compiles reachable Rust code from source, including the standard library. Native dependencies can require additional C build tools. The first build needs access to the dependencies in both the workspace and standard library lockfiles.
 

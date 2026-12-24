@@ -1,10 +1,12 @@
 use super::lexer::{self, Error, Kind};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Symbol(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Name {
     pub text: Symbol,
     pub mark: u32,
@@ -89,6 +91,7 @@ impl Symbol {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Interner {
     ids: HashMap<Box<str>, Symbol>,
     texts: Vec<Box<str>>,
@@ -127,7 +130,7 @@ impl Interner {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Token {
     pub kind: Kind,
     pub joint: bool,

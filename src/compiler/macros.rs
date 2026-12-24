@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 type Expand<T> = Result<T, Error>;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Marks {
     ids: HashMap<(u32, u32), u32>,
     pub parents: Vec<(u32, u32)>,

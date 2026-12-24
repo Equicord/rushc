@@ -1,5 +1,5 @@
 use super::{Function, Map, Result, SymbolId, Unit};
-use crate::compiler::low::{Compiled, Target};
+use crate::compiler::low::{AsmOperand, Base, Callee, Compiled, Inst, Referent, Target};
 use crate::compiler::object::Arch;
 use crate::compiler::{arm64, resolve::input_hash, x64};
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ struct Worker {
 
 struct Pending {
     symbol: SymbolId,
+    symbols: Vec<SymbolId>,
     name: String,
     key: u64,
     worker: Option<usize>,
@@ -87,14 +88,61 @@ impl Backend {
         &mut self,
         unit: &mut Unit,
         symbol: SymbolId,
-        function: Function,
+        mut function: Function,
         name: String,
     ) -> Result<()> {
         if self.pending.len() == 128 {
             self.collect(unit)?;
         }
         let mut hash = DefaultHasher::new();
+        let mut symbols = Vec::new();
         if self.cache.is_some() {
+            let mut local = Map::default();
+            let mut remap = |id: &mut SymbolId| {
+                *id = *local.entry(*id).or_insert_with(|| {
+                    symbols.push(*id);
+                    (symbols.len() - 1) as SymbolId
+                });
+            };
+            for inst in &mut function.insts {
+                let addr = match inst {
+                    Inst::Import { symbol, .. }
+                    | Inst::ThreadLocal { symbol, .. }
+                    | Inst::Call {
+                        callee: Callee::Symbol(symbol) | Callee::Import(symbol),
+                        ..
+                    } => {
+                        remap(symbol);
+                        continue;
+                    }
+                    Inst::Address { addr, .. }
+                    | Inst::Load { addr, .. }
+                    | Inst::Store { addr, .. }
+                    | Inst::AtomicLoad { addr, .. }
+                    | Inst::AtomicStore { addr, .. }
+                    | Inst::AtomicUpdate { addr, .. }
+                    | Inst::Exchange { addr, .. }
+                    | Inst::ExchangeWide { addr, .. }
+                    | Inst::FillMemory { to: addr, .. } => addr,
+                    Inst::CopyMemory { to, from, .. } => {
+                        if let Base::Symbol(id) = &mut from.base {
+                            remap(id);
+                        }
+                        to
+                    }
+                    _ => continue,
+                };
+                if let Base::Symbol(id) = &mut addr.base {
+                    remap(id);
+                }
+            }
+            for asm in &mut function.asms {
+                for operand in &mut asm.operands {
+                    if let AsmOperand::Symbol(id) = operand {
+                        remap(id);
+                    }
+                }
+            }
             function.hash(&mut hash);
         }
         let key = hash.finish();
@@ -112,6 +160,7 @@ impl Backend {
         };
         self.pending.push_back(Pending {
             symbol,
+            symbols,
             name,
             key,
             worker,
@@ -122,11 +171,12 @@ impl Backend {
     fn collect(&mut self, unit: &mut Unit) -> Result<()> {
         let Pending {
             symbol,
+            symbols,
             name,
             key,
             worker,
         } = self.pending.pop_front().unwrap();
-        let code = if let Some(i) = worker {
+        let mut code = if let Some(i) = worker {
             let code = self.workers[i]
                 .results
                 .recv()
@@ -142,6 +192,15 @@ impl Backend {
             self.new.entry(key).or_insert_with(|| bytes.clone());
             bincode::deserialize(bytes).map_err(|e| e.to_string())?
         };
+        if self.cache.is_some() {
+            for piece in &mut code.pieces {
+                for reference in &mut piece.references {
+                    if let Referent::Symbol(id) = &mut reference.to {
+                        *id = symbols[*id as usize];
+                    }
+                }
+            }
+        }
         unit.function(symbol, code, None);
         Ok(())
     }
