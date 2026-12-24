@@ -1,10 +1,13 @@
+mod system;
 mod table;
+pub mod text;
 
 use super::object::{Reloc, RelocKind, SymbolId};
 use table::*;
 
 pub use super::x64::{Address, Code, Error, Label, Place, Target};
-pub use table::Inst;
+pub use table::{Inst, NAMES};
+pub use text::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Reg(pub u8);
