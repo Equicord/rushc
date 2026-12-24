@@ -49,7 +49,7 @@ fn dep_info_paths(text: &str) -> Vec<PathBuf> {
 }
 
 fn record(path: PathBuf, snapshot: &mut Snapshot) {
-    if let Ok(meta) = fs::symlink_metadata(&path)
+    if let Ok(meta) = fs::metadata(&path)
         && let Ok(modified) = meta.modified()
     {
         snapshot.insert(path, (modified, meta.len()));

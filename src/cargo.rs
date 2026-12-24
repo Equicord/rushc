@@ -13,6 +13,7 @@ const FAST: &[&str] = &[
     "profile.rushc.incremental=true",
     "profile.rushc.strip=false",
     "target.x86_64-pc-windows-msvc.linker=\"rust-lld\"",
+    "target.aarch64-pc-windows-msvc.linker=\"rust-lld\"",
 ];
 
 fn command() -> Result<Command, String> {
