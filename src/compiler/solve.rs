@@ -2208,7 +2208,7 @@ impl<'s> Solver<'s> {
         let found = match self.select(0, id, trait_args, 0) {
             Choice::One(Candidate::Impl(item)) => {
                 let name = self.types.name(member);
-                let types = self.is_const(member);
+                let types = matches!(self.types.kind(member), ItemKind::TypeAlias { .. });
                 let mut best = self
                     .types
                     .member(item, name, types)

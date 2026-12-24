@@ -1135,19 +1135,13 @@ impl Lowering<'_, '_, '_> {
                     Some(low) => self.konst(*low, ty),
                     None => Const::scalar(ty, lowest),
                 };
+                let exclusive = high.is_some() && !inclusive;
                 let high = match high {
-                    Some(high) => {
-                        let value = self.konst(*high, ty);
-                        match value.as_bits() {
-                            Some(bits) if !inclusive => {
-                                Const::scalar(ty, bits.wrapping_sub(1) & all)
-                            }
-                            _ => value,
-                        }
-                    }
+                    Some(high) => self.konst(*high, ty),
                     None => Const::scalar(ty, highest),
                 };
-                list.extend([Arg::Const(low), Arg::Const(high)]);
+                let exclusive = Const::scalar(Ty::BOOL(), exclusive as u128);
+                list.extend([low, high, exclusive].map(Arg::Const));
             }
             hir::PatKind::Or(parts) => {
                 for part in parts {
@@ -1860,11 +1854,15 @@ impl Types<'_> {
                 match range {
                     PatternRange::NotNull => *out += " !null",
                     PatternRange::Ranges(list) => {
-                        for pair in list.chunks(2) {
+                        for &[low, high, exclusive] in list.as_chunks::<3>().0 {
                             out.push(' ');
-                            self.write_arg(out, pair[0], names);
-                            *out += "..=";
-                            self.write_arg(out, pair[1], names);
+                            self.write_arg(out, low, names);
+                            *out += if exclusive.konst().as_bits() == Some(1) {
+                                ".."
+                            } else {
+                                "..="
+                            };
+                            self.write_arg(out, high, names);
                         }
                     }
                 }

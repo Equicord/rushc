@@ -2,7 +2,7 @@ use super::ast::ItemKind;
 use super::collect::int_named;
 use super::program::{Fault, Program};
 use super::resolve::ItemId;
-use super::ty::{Arg, Args, Float, PatternRange, Ty, TyKind, subst};
+use super::ty::{Args, Float, PatternRange, Ty, TyKind, subst};
 use std::cmp::{Reverse, max, min};
 use std::rc::Rc;
 
@@ -974,11 +974,12 @@ impl Program<'_> {
                     PatternRange::NotNull => scalar.start = 1,
                     PatternRange::Ranges(list) => {
                         let mut ends = Vec::with_capacity(list.len());
-                        for arg in list.iter() {
-                            let Arg::Const(value) = arg else {
-                                return Err(Fault::Generic);
-                            };
-                            ends.push(self.bits(*value)?);
+                        for &[low, high, exclusive] in list.as_chunks::<3>().0 {
+                            let start = self.bits(low.konst())?;
+                            let end = self
+                                .bits(high.konst())?
+                                .wrapping_sub(self.bits(exclusive.konst())?);
+                            ends.extend([start, end & mask(scalar.size())]);
                         }
                         (scalar.start, scalar.end) = match ends[..] {
                             [start, end] => (start, end),
