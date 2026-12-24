@@ -1802,8 +1802,11 @@ impl Types<'_> {
             TyKind::FnDef(item, args) => {
                 let (FnItem::Fn(id) | FnItem::Struct(id) | FnItem::Variant(id, _)) = item;
                 *out += &format!("item {}", self.path_text(*id));
-                if let FnItem::Variant(_, index) = item {
-                    *out += &format!("#{index}");
+                if let FnItem::Variant(_, index) = item
+                    && let ItemKind::Enum(_, variants) = self.kind(*id)
+                {
+                    *out += "::";
+                    *out += text(variants[*index as usize].name.text);
                 }
                 self.write_args(out, args, names);
             }

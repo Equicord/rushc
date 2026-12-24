@@ -2360,9 +2360,9 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::check::{Index, check_body, check_signature};
+    use super::super::check::{Index, Typed, check_body, check_signature};
     use super::super::solve::{Solver, check_impls};
-    use super::super::ty::Flags;
+    use super::super::ty::{Flags, FnItem, Ty};
     use super::*;
     use crate::compiler::collect::Types;
     use crate::compiler::hir;
@@ -2469,6 +2469,182 @@ mod tests {
         }
         path.reverse();
         path.join("::")
+    }
+
+    fn list_body(solver: &mut Solver, item: ItemId, body: &hir::Body, typed: &Typed) -> String {
+        use crate::compiler::capture::{Hold, Part};
+        use crate::compiler::check::{AdjustKind, Named};
+        use crate::compiler::hir::*;
+        let names = solver.types.params(item);
+        let types = &solver.types;
+        let mut out = String::new();
+        let place = |span: Span| match types.session.position(span.at) {
+            Some((file, line, column)) => format!("{}:{line}:{column}", file.display()),
+            None => "unknown".into(),
+        };
+        let show = |ty: Ty| types.show(ty, &names);
+        let text = |symbol| types.session.interner.text(symbol);
+        for (id, expr) in body.tree.exprs.iter().enumerate() {
+            let id = id as ExprId;
+            let Some(ty) = typed.exprs[id as usize] else {
+                continue;
+            };
+            let mut more = String::new();
+            if let Some((item, args)) = typed.callees.get(&id) {
+                more = format!(
+                    " => {}{}",
+                    types.path_text(*item),
+                    types.show_args(args, &names)
+                );
+            }
+            let word = match &expr.kind {
+                ExprKind::Lit(_) => "lit",
+                ExprKind::Path(_) => {
+                    let (named, args) = &typed.values[&id];
+                    let args = types.show_args(args, &names);
+                    match named {
+                        Named::Local(_) => more += " local",
+                        Named::Fn(item)
+                        | Named::Const(item)
+                        | Named::Static(item)
+                        | Named::Ctor(FnItem::Fn(item) | FnItem::Struct(item)) => {
+                            more = format!(" => {}{args}", types.path_text(*item));
+                        }
+                        Named::Ctor(FnItem::Variant(item, index)) => {
+                            let ItemKind::Enum(_, variants) = types.kind(*item) else {
+                                unreachable!()
+                            };
+                            let name = text(variants[*index as usize].name.text);
+                            more = format!(" => {}::{name}{args}", types.path_text(*item));
+                        }
+                        Named::Param(index) => {
+                            more = format!(" => param {}", text(names[*index as usize].name));
+                        }
+                        Named::Error => more += " error",
+                    }
+                    "path"
+                }
+                ExprKind::Unary(..) => "unary",
+                ExprKind::Binary(..) => "binary",
+                ExprKind::Assign(..) => "assign",
+                ExprKind::AssignOp(..) => "assignop",
+                ExprKind::Cast(..) => {
+                    if typed.coerced_casts.contains(&id) {
+                        more += " coerced";
+                    }
+                    "cast"
+                }
+                ExprKind::Ascribe(..) => "ascribe",
+                ExprKind::Call(..) => "call",
+                ExprKind::Method(..) => "method",
+                ExprKind::Field(..) => {
+                    for index in typed.fields.get(&id).into_iter().flatten() {
+                        more += &format!(" .{index}");
+                    }
+                    "field"
+                }
+                ExprKind::Index(..) => "index",
+                ExprKind::Ref(..) => "ref",
+                ExprKind::RawRef(..) => "raw",
+                ExprKind::Tuple(_) => "tuple",
+                ExprKind::Array(_) => "array",
+                ExprKind::Repeat(..) => "repeat",
+                ExprKind::Struct(..) => {
+                    if let (Named::Ctor(FnItem::Variant(item, index)), args) = &typed.values[&id]
+                        && let ItemKind::Enum(_, variants) = types.kind(*item)
+                    {
+                        let name = text(variants[*index as usize].name.text);
+                        let args = types.show_args(args, &names);
+                        more = format!(" => {}::{name}{args}", types.path_text(*item));
+                    }
+                    "struct"
+                }
+                ExprKind::Block(_) => "block",
+                ExprKind::Const(_) => "const",
+                ExprKind::If(..) => "if",
+                ExprKind::Let(..) => "let",
+                ExprKind::Loop(..) => "loop",
+                ExprKind::Match(..) => "match",
+                ExprKind::Closure(_) => {
+                    let closure = typed.closures[&id];
+                    let data = &solver.closures[closure as usize];
+                    more += &format!(" {:?} ", data.kind.unwrap());
+                    more += &types.show_sig(&data.sig, &names);
+                    for capture in typed.captures.get(&closure).into_iter().flatten() {
+                        more += " [";
+                        more += text(body.tree.locals[capture.local as usize].name);
+                        for (part, _) in &capture.parts {
+                            more += &match part {
+                                Part::Deref => ".*".into(),
+                                Part::Field(index, variant) => format!(".{index}:{variant}"),
+                                Part::Index => ".[]".into(),
+                                Part::Subslice => ".[..]".into(),
+                            };
+                        }
+                        let hold = match capture.hold {
+                            Hold::Shared => "shared",
+                            Hold::Unique => "unique",
+                            Hold::Mutable => "mutable",
+                            Hold::Value => "value",
+                        };
+                        let ty = capture.parts.last().map_or(capture.base, |part| part.1);
+                        more += &format!(" {hold} {}]", show(ty));
+                    }
+                    "closure"
+                }
+                ExprKind::Return(_) => "return",
+                ExprKind::Break(..) => "break",
+                ExprKind::Continue(_) => "continue",
+                ExprKind::Yield(_) => "yield",
+                ExprKind::Become(_) => "become",
+                ExprKind::Use(_) => "use",
+                ExprKind::Offset(..) => "offset",
+                ExprKind::WrapBinder(..) | ExprKind::UnwrapBinder(..) => "binder",
+                ExprKind::Asm(_) => "asm",
+                _ => continue,
+            };
+            out += &format!("{}\t{word} {}{more}", place(expr.span), show(ty));
+            for adjust in typed.adjusts.get(&id).into_iter().flatten() {
+                let kind = match adjust.kind {
+                    AdjustKind::Overloaded(true) => "overloadedmut".into(),
+                    AdjustKind::Overloaded(false) => "overloaded".into(),
+                    AdjustKind::Ref(true) => "refmut".into(),
+                    AdjustKind::Ref(false) => "ref".into(),
+                    AdjustKind::Raw(true) => "rawmut".into(),
+                    AdjustKind::Raw(false) => "raw".into(),
+                    kind => format!("{kind:?}").to_lowercase(),
+                };
+                out += &format!(" | {kind} {}", show(adjust.ty));
+            }
+            out.push('\n');
+        }
+        for (id, pat) in body.tree.pats.iter().enumerate() {
+            let id = id as PatId;
+            let Some(mut ty) = typed.pats[id as usize] else {
+                continue;
+            };
+            let mut span = pat.span;
+            let mut more = String::new();
+            let word = match &pat.kind {
+                PatKind::Bind(mode, local, _) => {
+                    let data = &body.tree.locals[*local as usize];
+                    span = data.span;
+                    ty = typed.locals[*local as usize].unwrap_or(ty);
+                    more += match typed.modes.get(&id).unwrap_or(mode) {
+                        BindMode::Move => "",
+                        BindMode::Ref => " by ref",
+                        BindMode::RefMut => " by refmut",
+                    };
+                    "bind"
+                }
+                _ => "pat",
+            };
+            for ty in typed.peels.get(&id).into_iter().flatten() {
+                more += &format!(" | {}", show(*ty));
+            }
+            out += &format!("{}\t{word} {}{more}\n", place(span), show(ty));
+        }
+        out
     }
 
     fn list_paths(
@@ -2847,6 +3023,8 @@ mod tests {
                 let (mut done, mut broken, mut skipped) = (0, 0, 0);
                 let mut slow: Vec<(Duration, ItemId)> = Vec::new();
                 let mut tally: [(usize, Vec<String>); 4] = Default::default();
+                let types_to = std::env::var_os("RUSHC_BODIES").map(PathBuf::from);
+                let mut lists: HashMap<CrateId, String> = HashMap::new();
                 for (item, body) in &kept {
                     let krate = solver.types.crate_of(*item);
                     let name = solver.types.session.crates[krate as usize].name;
@@ -2869,6 +3047,17 @@ mod tests {
                     match std::panic::catch_unwind(run) {
                         Err(_) => println!("  panicked in {}", solver.types.item_place(*item)),
                         Ok(typed) => {
+                            let data = &solver.types.session.items[*item as usize];
+                            let parent = data
+                                .parent
+                                .map(|parent| &solver.types.session.items[parent as usize]);
+                            if types_to.is_some()
+                                && !parent
+                                    .is_some_and(|parent| is_derived(solver.types.session, parent))
+                            {
+                                *lists.entry(krate).or_default() +=
+                                    &list_body(&mut solver, *item, body, &typed);
+                            }
                             for (ty, expr) in typed.exprs.iter().zip(&body.tree.exprs) {
                                 let kind = match ty {
                                     None => 0,
@@ -2889,6 +3078,11 @@ mod tests {
                     slow.push((begun.elapsed(), *item));
                     done += 1;
                     broken += usize::from(solver.types.session.problems.len() > before);
+                }
+                for (krate, name) in &names {
+                    if let (Some(folder), Some(text)) = (&types_to, lists.remove(krate)) {
+                        std::fs::write(folder.join(name), text).unwrap();
+                    }
                 }
                 println!(
                     "checked {done} bodies in {:?}, {broken} with problems, {skipped} skipped",

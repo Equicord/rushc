@@ -1508,9 +1508,15 @@ impl<'a> Lower<'a> {
                     .problem(span.at, "&pin expressions aren't supported yet");
                 ExprKind::Error
             }
-            ast::ExprKind::Paren(inner) | ast::ExprKind::Attributed(_, inner) => {
-                return self.expr(inner);
+            ast::ExprKind::Paren(inner) => {
+                let id = self.expr(inner);
+                let inner = &mut self.tree.exprs[id as usize].span;
+                if inner.mark == span.mark {
+                    *inner = span;
+                }
+                return id;
             }
+            ast::ExprKind::Attributed(_, inner) => return self.expr(inner),
             ast::ExprKind::Tuple(parts) => ExprKind::Tuple(self.exprs(parts)),
             ast::ExprKind::Array(parts) => ExprKind::Array(self.exprs(parts)),
             ast::ExprKind::Repeat(value, count) => {

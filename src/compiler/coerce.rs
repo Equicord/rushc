@@ -120,7 +120,7 @@ impl Checker<'_, '_, '_> {
                 if *mutable && !source {
                     return None;
                 }
-                return self.reborrow(from, to, *source, *mutable);
+                return self.reborrow(from, to, *mutable, joins);
             }
             (TyKind::FnDef(item, _), TyKind::FnPtr(wanted)) => {
                 let sig = self.reified(*item, from, span);
@@ -150,8 +150,8 @@ impl Checker<'_, '_, '_> {
         &mut self,
         from: Ty,
         to: Ty,
-        source: bool,
         mutable: bool,
+        joins: bool,
     ) -> Option<(Vec<Adjust>, Ty)> {
         let mut steps = Vec::new();
         let mut ty = from;
@@ -169,7 +169,11 @@ impl Checker<'_, '_, '_> {
                 .attempt(|this| this.unify(target, to).then_some(()))
                 .is_some()
             {
-                if steps.len() == 1 && !source && self.resolve(target) == self.resolve(from) {
+                if joins
+                    && steps.len() == 1
+                    && self.resolve(target) == self.resolve(from)
+                    && !mutable
+                {
                     return Some((Vec::new(), to));
                 }
                 steps.push(Adjust {
@@ -203,23 +207,11 @@ impl Checker<'_, '_, '_> {
         to: Ty,
         wanted: &Sig,
     ) -> Option<(Vec<Adjust>, Ty)> {
-        let pointer = Ty::new(TyKind::FnPtr(sig));
-        let mut list = Vec::new();
-        if let Some(kind) = reify {
-            list.push(Adjust { kind, ty: pointer });
-        }
-        let mut made = pointer;
-        if wanted.is_unsafe && !sig.is_unsafe {
-            made = Ty::new(TyKind::FnPtr(Sig {
-                is_unsafe: true,
-                ..sig
-            }));
-            list.push(Adjust {
-                kind: AdjustKind::Unsafe,
-                ty: made,
-            });
-        }
-        self.unify(made, to).then_some((list, to))
+        let is_unsafe = sig.is_unsafe || wanted.is_unsafe;
+        let ty = Ty::new(TyKind::FnPtr(Sig { is_unsafe, ..sig }));
+        let kind = reify.or((is_unsafe && !sig.is_unsafe).then_some(AdjustKind::Unsafe));
+        let list = kind.map(|kind| Adjust { kind, ty }).into_iter().collect();
+        self.unify(ty, to).then_some((list, to))
     }
 
     fn may_unsize(&self, from: Ty, to: Ty) -> bool {
@@ -331,7 +323,8 @@ impl Checker<'_, '_, '_> {
 
     pub fn join(&mut self, before: &[ExprId], known: Ty, id: ExprId, ty: Ty) -> Option<Ty> {
         let (known, ty) = (self.known(known), self.known(ty));
-        if self.resolve(known) == self.resolve(ty) {
+        if self.resolve(known) == self.resolve(ty) && !matches!(ty.kind(), TyKind::Ref(_, _, true))
+        {
             return Some(known);
         }
         let span = self.tree.exprs[id as usize].span;
@@ -422,7 +415,9 @@ impl Checker<'_, '_, '_> {
             return;
         }
         if self.try_coerce(value, from, to).is_some() {
-            self.typed.coerced_casts.insert(id);
+            if !matches!((from.kind(), to.kind()), (TyKind::Ptr(..), TyKind::Ptr(..))) {
+                self.typed.coerced_casts.insert(id);
+            }
             return;
         }
         let (from, to) = (self.resolve(from), self.resolve(to));

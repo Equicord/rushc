@@ -1474,7 +1474,8 @@ impl<'a, 's, 't> Checker<'a, 's, 't> {
         self.declare(stmt.pat, ty, stmt.init, !simple, span);
         if let Some(otherwise) = stmt.otherwise {
             let before = replace(&mut self.diverges, false);
-            self.expr_is(otherwise, Ty::NEVER());
+            let ty = self.expr(otherwise, Expect::None);
+            self.same(self.tree.exprs[otherwise as usize].span, Ty::NEVER(), ty);
             self.diverges = before;
         }
     }
