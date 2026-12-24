@@ -62,7 +62,13 @@ fn walk(dir: &Path, snapshot: &mut Snapshot) {
             continue;
         };
         if kind.is_file() {
-            record(entry.path(), snapshot);
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "rs" || extension == "toml")
+            {
+                record(path, snapshot);
+            }
         } else if kind.is_dir() {
             let name = entry.file_name();
             if name != "target"
@@ -75,14 +81,20 @@ fn walk(dir: &Path, snapshot: &mut Snapshot) {
     }
 }
 
-fn snapshot(root: &Path, packages: &[PathBuf], output: &Path) -> Snapshot {
+fn snapshot(root: &Path, packages: &[PathBuf], target: &Path) -> Snapshot {
     let mut snapshot = Snapshot::new();
     record(root.join("Cargo.toml"), &mut snapshot);
     record(root.join("Cargo.lock"), &mut snapshot);
     for package in packages {
         walk(package, &mut snapshot);
     }
-    for entry in fs::read_dir(output).into_iter().flatten().flatten() {
+    let outputs = fs::read_dir(target)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join(cargo::PROFILE))
+        .chain([target.join(cargo::PROFILE)]);
+    for entry in outputs.flat_map(fs::read_dir).flatten().flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|extension| extension == "d") {
             for dep in dep_info_paths(&fs::read_to_string(&path).unwrap_or_default()) {
@@ -102,7 +114,7 @@ pub fn watch(args: &[OsString]) -> Result<bool, String> {
             .ok_or("cargo returned incomplete project data")
     };
     let root = path("workspace_root")?;
-    let output = path("target_directory")?.join(cargo::PROFILE);
+    let target = path("target_directory")?;
     let packages: Vec<_> = json_strings(&metadata, "manifest_path")
         .iter()
         .filter_map(|manifest| Path::new(manifest).parent())
@@ -110,7 +122,7 @@ pub fn watch(args: &[OsString]) -> Result<bool, String> {
         .collect();
 
     loop {
-        let before = snapshot(&root, &packages, &output);
+        let before = snapshot(&root, &packages, &target);
         let start = Instant::now();
         let ok = cargo::fast("build", args)?;
         eprintln!(
@@ -118,7 +130,7 @@ pub fn watch(args: &[OsString]) -> Result<bool, String> {
             if ok { "built" } else { "failed" },
             start.elapsed().as_secs_f32()
         );
-        let mut seen = snapshot(&root, &packages, &output);
+        let mut seen = snapshot(&root, &packages, &target);
         if before
             .iter()
             .any(|(path, state)| seen.get(path) != Some(state))
@@ -127,7 +139,7 @@ pub fn watch(args: &[OsString]) -> Result<bool, String> {
         }
         loop {
             sleep(POLL);
-            let now = snapshot(&root, &packages, &output);
+            let now = snapshot(&root, &packages, &target);
             if now != seen {
                 break;
             }
