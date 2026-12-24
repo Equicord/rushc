@@ -294,6 +294,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 frontend: Frontend::default(),
                 root: 0,
                 restored: false,
+                snapshot: None,
                 release,
                 target,
                 cfg,
@@ -343,6 +344,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 graph.root = index;
                 graph.frontend = Frontend::default();
                 graph.restored = false;
+                graph.snapshot = None;
                 if let Some(cached) = graph.restore() {
                     graph.frontend = cached;
                     graph.restored = true;
@@ -393,6 +395,7 @@ struct Graph {
     frontend: Frontend,
     root: usize,
     restored: bool,
+    snapshot: Option<u64>,
     release: bool,
     target: Target,
     cfg: Vec<String>,
@@ -437,7 +440,7 @@ impl Inputs {
 }
 
 impl Graph {
-    fn restore(&self) -> Option<Frontend> {
+    fn restore(&mut self) -> Option<Frontend> {
         let file = self.out.join(format!("frontend-{}", self.root));
         let bytes = fs::read(file).ok()?;
         let (header, mut data) = bytes.split_at_checked(8)?;
@@ -448,10 +451,12 @@ impl Graph {
         if !inputs.current(self) {
             return None;
         }
-        bincode::options().deserialize(data).ok()
+        let frontend = bincode::options().deserialize(data).ok()?;
+        self.snapshot = Some(u64::from_le_bytes(header.try_into().ok()?));
+        Some(frontend)
     }
 
-    fn save_frontend(&self, script: Option<&Path>) -> Result<(), String> {
+    fn save_frontend(&mut self, script: Option<&Path>) -> Result<(), String> {
         let Some(inputs) = self.inputs(script) else {
             return Ok(());
         };
@@ -461,6 +466,7 @@ impl Graph {
             .map_err(|e| e.to_string())?;
         let check = input_hash(&bytes[8..]) ^ self.stamp;
         bytes[..8].copy_from_slice(&check.to_le_bytes());
+        self.snapshot = Some(check);
         fs::write(self.out.join(format!("frontend-{}", self.root)), bytes)
             .map_err(|e| e.to_string())
     }
@@ -567,7 +573,7 @@ impl Graph {
             },
             !shared,
             (dest.parent() == Some(&self.out))
-                .then(|| (dest.with_added_extension("code"), self.stamp)),
+                .then(|| (dest.with_added_extension("code"), self.stamp, self.snapshot)),
             self.release,
         )
         .map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -704,6 +710,22 @@ impl Graph {
             }
         } else if index == self.root && !self.restored {
             self.save_frontend(None)?;
+        }
+        if index == self.root
+            && let Some(stamp) = &mut self.snapshot
+        {
+            let mut hash = DefaultHasher::new();
+            stamp.hash(&mut hash);
+            options.cfg.hash(&mut hash);
+            options
+                .env
+                .iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .hash(&mut hash);
+            if let Some((run, _)) = script {
+                self.frontend.scripts.get(&run).hash(&mut hash);
+            }
+            *stamp = hash.finish();
         }
         let start = self.frontend.session.items.len();
         let id = self.frontend.session.load(&options, &self.cfg, &externs);

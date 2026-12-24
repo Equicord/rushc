@@ -1,12 +1,12 @@
 use super::{coff, elf, macho};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Arch {
     X64,
     Arm64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum Os {
     Windows,
@@ -17,7 +17,7 @@ pub enum Os {
 pub type SectionId = u32;
 pub type SymbolId = u32;
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Object {
     pub arch: Arch,
     pub os: Os,
@@ -25,7 +25,7 @@ pub struct Object {
     pub symbols: Vec<Symbol>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SectionKind {
     Code,
     ReadOnly,
@@ -39,7 +39,7 @@ pub enum SectionKind {
     LinkerInfo,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Section {
     pub name: String,
     pub kind: SectionKind,
@@ -50,14 +50,14 @@ pub struct Section {
     pub group: Option<Group>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Group {
     Any(SymbolId),
     Only(SymbolId),
     With(SectionId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Linkage {
     Local,
     Hidden,
@@ -65,14 +65,14 @@ pub enum Linkage {
     Weak,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SymbolKind {
     Function,
     Data,
     Thread,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub place: Option<(SectionId, u64)>,
@@ -81,7 +81,7 @@ pub struct Symbol {
     pub kind: SymbolKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reloc {
     pub at: u64,
     pub kind: RelocKind,

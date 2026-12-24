@@ -182,6 +182,8 @@ pub struct Expansion {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct File {
+    buffer: BufferId,
+    krate: CrateId,
     base: u32,
     path: PathBuf,
     text: String,
@@ -216,6 +218,9 @@ pub enum Miss {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Session {
+    #[serde(skip)]
+    pub late_inputs: Option<HashMap<PathBuf, Option<u64>>>,
+    included: HashSet<PathBuf>,
     pub interner: Interner,
     pub marks: Marks,
     files: Vec<File>,
@@ -326,6 +331,111 @@ impl Session {
             scopes: vec![Scope::Root],
             ..Default::default()
         }
+    }
+
+    pub fn body_hashes(&self, krate: CrateId, stamp: u64) -> (u64, HashMap<ItemId, u64>) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        stamp.hash(&mut hash);
+        let root = &self.crates[krate as usize];
+        let mut inputs = root.inputs.clone();
+        let mut by_file = HashMap::<BufferId, Vec<_>>::new();
+        for (id, data) in self.items.iter().enumerate() {
+            if self.modules[data.module as usize].krate != krate || data.parent.is_some() {
+                continue;
+            }
+            let ItemKind::Fn(f) = &data.item.kind else {
+                continue;
+            };
+            let Some(body) = &f.body else { continue };
+            if f.is_const || f.is_async || f.is_gen || !f.generics.params.is_empty() {
+                continue;
+            }
+            let tokens = &self.buffers[data.buffer as usize];
+            let start = body.at as usize;
+            if tokens[start].kind != Kind::Open(b'{') {
+                continue;
+            }
+            let end = group_end(tokens, start) - 1;
+            if tokens[data.item.at as usize..start]
+                .iter()
+                .any(|t| self.interner.text(t.symbol) == "impl")
+                || data
+                    .metas
+                    .iter()
+                    .any(|m| self.interner.text(tokens[m.start as usize].symbol) == "define_opaque")
+                || tokens[start..end].iter().any(|t| {
+                    matches!(t.kind, Kind::Punct(b'#' | b'!'))
+                        || matches!(
+                            self.interner.text(t.symbol),
+                            "impl"
+                                | "fn"
+                                | "struct"
+                                | "enum"
+                                | "mod"
+                                | "trait"
+                                | "static"
+                                | "extern"
+                                | "const"
+                                | "type"
+                                | "use"
+                        )
+                })
+            {
+                continue;
+            }
+            by_file.entry(data.buffer).or_default().push((
+                tokens[start].start,
+                tokens[end].start,
+                id as ItemId,
+            ));
+        }
+        let mut bodies = HashMap::new();
+        for file in self.files.iter().filter(|file| file.krate == krate) {
+            let Some(mut spans) = by_file.remove(&file.buffer) else {
+                continue;
+            };
+            if self.included.contains(&file.path) || inputs.remove(&file.path).is_none() {
+                continue;
+            }
+            file.path.hash(&mut hash);
+            spans.sort_unstable();
+            let mut from = 0;
+            for (start, end, id) in spans {
+                let start = (start - file.base) as usize;
+                let end = (end - file.base) as usize + 1;
+                if start < from {
+                    continue;
+                }
+                file.text[from..start].hash(&mut hash);
+                id.hash(&mut hash);
+                let block = &file.text[start..end];
+                block.matches('\n').count().hash(&mut hash);
+                if !file.text[end..]
+                    .split('\n')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+                {
+                    block
+                        .rsplit('\n')
+                        .next()
+                        .unwrap()
+                        .chars()
+                        .count()
+                        .hash(&mut hash);
+                }
+                bodies.insert(id, input_hash(block.as_bytes()));
+                from = end;
+            }
+            file.text[from..].hash(&mut hash);
+        }
+        inputs
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .hash(&mut hash);
+        (hash.finish(), bodies)
     }
 
     pub fn position(&self, at: u32) -> Option<(&FilePath, usize, usize)> {
@@ -480,13 +590,18 @@ impl Session {
 
     fn read_input(&mut self, krate: CrateId, path: &FilePath) -> std::io::Result<Vec<u8>> {
         let bytes = std::fs::read(path)?;
-        self.crates[krate as usize]
-            .inputs
-            .insert(path.into(), Some(input_hash(&bytes)));
+        let hash = Some(input_hash(&bytes));
+        self.crates[krate as usize].inputs.insert(path.into(), hash);
+        if let Some(inputs) = &mut self.late_inputs {
+            inputs.insert(path.into(), hash);
+        }
         Ok(bytes)
     }
 
     pub fn open_file(&mut self, krate: CrateId, path: &FilePath, at: u32) -> Option<BufferId> {
+        if self.crates[krate as usize].inputs.contains_key(path) {
+            self.included.insert(path.into());
+        }
         let text = match self
             .read_input(krate, path)
             .and_then(|v| String::from_utf8(v).map_err(std::io::Error::other))
@@ -504,6 +619,8 @@ impl Session {
             .map_or(1, |file| file.base + file.text.len() as u32 + 1);
         let found = tokens(&text, &mut self.interner);
         self.files.push(File {
+            buffer: self.buffers.len() as BufferId,
+            krate,
             base,
             path: path.into(),
             text,
@@ -1591,6 +1708,9 @@ impl Session {
                 let flat = place.own_dir.join(format!("{name}.rs"));
                 let nested = place.own_dir.join(&name).join("mod.rs");
                 if !flat.is_file() && nested.is_file() {
+                    if let Some(inputs) = &mut self.late_inputs {
+                        inputs.insert(flat.clone(), None);
+                    }
                     self.crates[krate as usize].inputs.insert(flat, None);
                     (nested, true)
                 } else {
@@ -2275,6 +2395,7 @@ impl Session {
         mark: u32,
     ) -> Result<Vec<u8>, Error> {
         let path = self.beside(input, site, mark)?;
+        self.included.insert(path.clone());
         self.read_input(self.modules[site.module as usize].krate, &path)
             .or(Err(Error {
                 at: site.at,

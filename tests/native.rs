@@ -591,9 +591,92 @@ fn main() -> i32 {{ {call}() }}
         assert!(output.status.success(), "{log}");
         if result == 2 {
             assert!(log.contains("resolved crates for rebind"), "{log}");
+            assert!(
+                log.contains("Bodies: 1 checked and lowered, 2 reused"),
+                "{log}"
+            );
             assert!(log.contains("Functions: 0 compiled"), "{log}");
         }
         assert_eq!(Command::new(&exe).status().unwrap().code(), Some(result));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
+fn native_incremental_bodies() {
+    let dir = std::env::temp_dir().join(format!("rushc-bodies-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='bodies'\nversion='0.0.1'\nedition='2024'",
+    )
+    .unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
+    compile
+        .current_dir(&dir)
+        .env("RUSTC", dir.join("missing-rustc"))
+        .env("RUSHC_TIMINGS", "1")
+        .args(["native", "--manifest-path", "Cargo.toml", "--offline"]);
+    let exe = dir.join(format!(
+        "target/rushc-native/bodies{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let delta = dir.join("src/delta");
+    fs::write(&delta, [3]).unwrap();
+    for (value, extra, status, reused) in [
+        ("1", "2", 6, false),
+        ("12", "2", 17, true),
+        ("12", "5", 20, true),
+        ("false", "2", 20, false),
+        ("15", "4", 22, true),
+        ("16", "4", 27, false),
+        ("17", "4", 28, true),
+        ("18", "4", 29, false),
+        ("19", "4", 30, false),
+        ("other()", "4", 30, false),
+    ] {
+        if value == "16" {
+            fs::write(&delta, [7]).unwrap();
+        }
+        if value == "19" {
+            fs::write(exe.with_added_extension("unit"), b"broken").unwrap();
+        }
+        if value == "18" {
+            fs::write(exe.with_added_extension("bodies"), b"broken").unwrap();
+        }
+        fs::write(
+            dir.join("src/main.rs"),
+            format!(
+                r#"
+fn other() -> i32 {{ 19 }}
+fn value() -> i32 {{ {value} }}
+fn extra() -> i32 {{ {extra} }}
+fn main() -> i32 {{ value() + extra() + include_bytes!("delta")[0] as i32 }}
+"#
+            ),
+        )
+        .unwrap();
+        let output = compile.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), value != "false", "{value} {log}");
+        if value == "false" {
+            assert!(log.contains("expected i32"), "{log}");
+        }
+        assert_eq!(log.contains("Bodies:"), reused, "{value} {log}");
+        if reused {
+            let changed = if value == "15" { 2 } else { 1 };
+            assert!(
+                log.contains(&format!("Bodies: {changed} checked and lowered")),
+                "{value} {log}"
+            );
+        }
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(status),
+            "{value}"
+        );
     }
     fs::remove_dir_all(dir).unwrap();
 }

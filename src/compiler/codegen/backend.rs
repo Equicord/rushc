@@ -21,6 +21,7 @@ struct Pending {
     name: String,
     key: u64,
     worker: Option<usize>,
+    defer: bool,
 }
 
 pub(super) struct Backend {
@@ -31,6 +32,7 @@ pub(super) struct Backend {
     new: Map<u64, Vec<u8>>,
     built: usize,
     reused: usize,
+    deferred: Vec<(SymbolId, Compiled)>,
 }
 
 impl Backend {
@@ -81,6 +83,7 @@ impl Backend {
             new: Map::default(),
             built: 0,
             reused: 0,
+            deferred: Vec::new(),
         })
     }
 
@@ -90,6 +93,7 @@ impl Backend {
         symbol: SymbolId,
         mut function: Function,
         name: String,
+        defer: bool,
     ) -> Result<()> {
         if self.pending.len() == 128 {
             self.collect(unit)?;
@@ -164,6 +168,7 @@ impl Backend {
             name,
             key,
             worker,
+            defer,
         });
         Ok(())
     }
@@ -175,6 +180,7 @@ impl Backend {
             name,
             key,
             worker,
+            defer,
         } = self.pending.pop_front().unwrap();
         let mut code = if let Some(i) = worker {
             let code = self.workers[i]
@@ -201,11 +207,15 @@ impl Backend {
                 }
             }
         }
-        unit.function(symbol, code, None);
+        if defer {
+            self.deferred.push((symbol, code));
+        } else {
+            unit.function(symbol, code, None);
+        }
         Ok(())
     }
 
-    pub fn finish(mut self, unit: &mut Unit) -> Result<()> {
+    pub fn finish(mut self, unit: &mut Unit, save: bool) -> Result<Vec<(SymbolId, Compiled)>> {
         while !self.pending.is_empty() {
             self.collect(unit)?;
         }
@@ -223,12 +233,15 @@ impl Backend {
                     self.built, self.reused
                 );
             }
+            if !save {
+                return Ok(self.deferred);
+            }
             let mut bytes = vec![0; 8];
             bincode::serialize_into(&mut bytes, &self.new).map_err(|e| e.to_string())?;
             let check = input_hash(&bytes[8..]) ^ stamp;
             bytes[..8].copy_from_slice(&check.to_le_bytes());
             fs::write(path, bytes).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(self.deferred)
     }
 }

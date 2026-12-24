@@ -19,10 +19,11 @@ use super::{assembler, hir};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod backend;
+mod incremental;
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct NativeObject {
     pub bytes: Vec<u8>,
     pub libraries: BTreeSet<String>,
@@ -745,46 +746,33 @@ pub fn generate(
     program: &mut Program<'_>,
     target: low::Target,
     link: bool,
-    cache: Option<(std::path::PathBuf, u64)>,
+    cache: Option<(std::path::PathBuf, u64, Option<u64>)>,
     release: bool,
 ) -> Result<NativeObject> {
     let root = program.solver.types.session.crates[program.krate as usize].root;
-    let mut module = Module {
-        target,
-        program,
-        windows: target.os == object::Os::Windows,
-        unit: Unit::new(target),
-        symbols: Map::default(),
-        vtables: Map::default(),
-        constants: Map::default(),
-        locations: Map::default(),
-        signatures: Map::default(),
-        helpers: Map::default(),
-        allocator: Map::default(),
-        output: NativeObject::default(),
-        pending: Vec::new(),
-        literals: 0,
-        entry: None,
-    };
-    let count = module.program.solver.types.session.items.len() as ItemId;
-    for item in 0..count {
-        let types = &mut module.program.solver.types;
-        if let Some(suffix) = types
+    let mut plan = cache.as_ref().and_then(|(path, version, stamp)| {
+        let (key, bodies) = program
+            .solver
+            .types
             .session
-            .interner
-            .text(types.name(item))
-            .strip_prefix("__rdl_")
-            && types.has_attribute(item, "rustc_std_internal_symbol")
-        {
-            module.allocator.insert(format!("__rust_{suffix}"), item);
-        }
-        if matches!(types.kind(item), ItemKind::Const { value: Some(_), .. })
-            && types.session.interner.text(types.name(item)) == "_"
-        {
-            types.session.body(item);
+            .body_hashes(program.krate, (*stamp)?);
+        (!bodies.is_empty()).then(|| incremental::Plan {
+            path: path.with_extension("bodies"),
+            key,
+            version: *version,
+            limit: program.solver.types.session.items.len() as ItemId,
+            bodies,
+            symbols: Map::default(),
+        })
+    });
+    if let Some(plan) = &plan {
+        program.solver.types.session.late_inputs = Some(Default::default());
+        if let Some(module) = plan.resume(program, target, release)? {
+            return module.finish();
         }
     }
-    module.program.index.update(&mut module.program.solver);
+    let count = program.solver.types.session.items.len() as ItemId;
+    let mut module = Module::new(program, target);
     let mut assemblies = Vec::new();
     for i in 0..module.program.solver.types.session.assemblies.len() {
         let session = &mut module.program.solver.types.session;
@@ -965,7 +953,7 @@ pub fn generate(
             "no main or exported functions, add #[unsafe(no_mangle)] to an entry point".into(),
         );
     }
-    let mut backend = backend::Backend::new(target, cache)?;
+    let mut backend = backend::Backend::new(target, cache.map(|(path, stamp, _)| (path, stamp)))?;
     let mut failures = Vec::new();
     let mut compiled_count = 0;
     let timing = std::env::var_os("RUSHC_TIMINGS").is_some();
@@ -1256,42 +1244,28 @@ pub fn generate(
             {
                 return Err("native main must take no parameters and return () or i32".into());
             }
-            let mut lower = Lower {
-                module: &mut module,
-                body: &body,
-                args,
-                locals: Vec::new(),
-                conditional_drops: Vec::new(),
-                caller: None,
-                function: Function {
-                    signature: 0,
-                    features: low::Features::default(),
-                    params: Vec::new(),
-                    regs: Vec::new(),
-                    slots: Vec::new(),
-                    blocks: Vec::new(),
-                    pads: Vec::new(),
-                    insts: Vec::new(),
-                    values: Vec::new(),
-                    cases: Vec::new(),
-                    bytes: Vec::new(),
-                    signatures: vec![signature],
-                    asms: Vec::new(),
-                    frame: FrameUse::Normal,
-                },
-            };
+            let before = module.unit.symbol_count();
+            let pending = module.pending.len();
             let start = timing.then(std::time::Instant::now);
-            lower.build().map_err(|e| format!("{name}: {e}"))?;
+            let function = module.lower(&body, args, signature, &name, release)?;
             if let Some(start) = start {
                 lowering += start.elapsed();
             }
-            let mut function = lower.function;
-            diagnostics(module.program.solver.types.session)?;
-            function.check().map_err(|e| format!("{name}: {e}"))?;
-            if release {
-                function.fold_constants();
-            }
-            backend.submit(&mut module.unit, symbol, function, name)?;
+            let defer = if let Some(plan) = &mut plan
+                && let Source::Item(item) = source
+                && args.is_empty()
+                && module.unit.symbol_count() - before == module.pending.len() - pending
+                && module.pending[pending..].iter().all(|(source, args)| {
+                    matches!(source, Source::Item(item) if *item < plan.limit) && args.is_empty()
+                })
+                && plan.bodies.contains_key(&item)
+            {
+                plan.symbols.insert(item, symbol);
+                true
+            } else {
+                false
+            };
+            backend.submit(&mut module.unit, symbol, function, name, defer)?;
             compiled_count += 1;
             Ok(())
         })();
@@ -1303,7 +1277,7 @@ pub fn generate(
             failures.push(error);
         }
     }
-    backend.finish(&mut module.unit)?;
+    let mut deferred = backend.finish(&mut module.unit, true)?;
     if timing {
         eprintln!(
             "   Function bodies {:.3}s, lowering {:.3}s",
@@ -1321,34 +1295,128 @@ pub fn generate(
     for asm in assemblies {
         module.unit.assembly(asm)?;
     }
-    let mut object = module.unit.finish();
-    if target.shared && target.os == object::Os::Windows {
-        let mut exports = String::new();
-        for sym in &object.symbols {
-            if sym.linkage == Linkage::Global && sym.place.is_some() {
-                if sym.name.contains(['"', '\0']) {
-                    return Err("invalid DLL export name".into());
-                }
-                exports.push_str(&format!(" /EXPORT:\"{}\"", sym.name));
-                if sym.kind == SymbolKind::Data {
-                    exports.push_str(",DATA");
-                }
+    if let Some(plan) = plan {
+        deferred = plan.save(&mut module, deferred, compiled_count)?;
+    }
+    for (id, code) in deferred {
+        module.unit.function(id, code, None);
+    }
+    module.finish()
+}
+
+impl<'a, 's> Module<'a, 's> {
+    fn new(program: &'a mut Program<'s>, target: low::Target) -> Self {
+        let count = program.solver.types.session.items.len() as ItemId;
+        let mut module = Self {
+            target,
+            program,
+            windows: target.os == object::Os::Windows,
+            unit: Unit::new(target),
+            symbols: Map::default(),
+            vtables: Map::default(),
+            constants: Map::default(),
+            locations: Map::default(),
+            signatures: Map::default(),
+            helpers: Map::default(),
+            allocator: Map::default(),
+            output: NativeObject::default(),
+            pending: Vec::new(),
+            literals: 0,
+            entry: None,
+        };
+        for item in 0..count {
+            let types = &mut module.program.solver.types;
+            if let Some(suffix) = types
+                .session
+                .interner
+                .text(types.name(item))
+                .strip_prefix("__rdl_")
+                && types.has_attribute(item, "rustc_std_internal_symbol")
+            {
+                module.allocator.insert(format!("__rust_{suffix}"), item);
+            }
+            if matches!(types.kind(item), ItemKind::Const { value: Some(_), .. })
+                && types.session.interner.text(types.name(item)) == "_"
+            {
+                types.session.body(item);
             }
         }
-        if !exports.is_empty() {
-            object.sections.push(object::Section {
-                kind: SectionKind::LinkerInfo,
-                name: ".drectve".into(),
-                data: exports.into_bytes(),
-                zeroed: 0,
-                align: 1,
-                relocs: vec![],
-                group: None,
-            });
-        }
+        module.program.index.update(&mut module.program.solver);
+        module
     }
-    module.output.bytes = object::write(&object)?;
-    Ok(module.output)
+
+    fn lower(
+        &mut self,
+        body: &mir::Body,
+        args: Args,
+        signature: Signature,
+        name: &str,
+        release: bool,
+    ) -> Result<Function> {
+        let mut lower = Lower {
+            module: self,
+            body,
+            args,
+            locals: Vec::new(),
+            conditional_drops: Vec::new(),
+            caller: None,
+            function: Function {
+                signature: 0,
+                features: low::Features::default(),
+                params: Vec::new(),
+                regs: Vec::new(),
+                slots: Vec::new(),
+                blocks: Vec::new(),
+                pads: Vec::new(),
+                insts: Vec::new(),
+                values: Vec::new(),
+                cases: Vec::new(),
+                bytes: Vec::new(),
+                signatures: vec![signature],
+                asms: Vec::new(),
+                frame: FrameUse::Normal,
+            },
+        };
+        lower.build().map_err(|e| format!("{name}: {e}"))?;
+        let mut function = lower.function;
+        diagnostics(self.program.solver.types.session)?;
+        function.check().map_err(|e| format!("{name}: {e}"))?;
+        if release {
+            function.fold_constants();
+        }
+        Ok(function)
+    }
+
+    fn finish(mut self) -> Result<NativeObject> {
+        let mut object = self.unit.finish();
+        if self.target.shared && self.target.os == object::Os::Windows {
+            let mut exports = String::new();
+            for sym in &object.symbols {
+                if sym.linkage == Linkage::Global && sym.place.is_some() {
+                    if sym.name.contains(['"', '\0']) {
+                        return Err("invalid DLL export name".into());
+                    }
+                    exports.push_str(&format!(" /EXPORT:\"{}\"", sym.name));
+                    if sym.kind == SymbolKind::Data {
+                        exports.push_str(",DATA");
+                    }
+                }
+            }
+            if !exports.is_empty() {
+                object.sections.push(object::Section {
+                    kind: SectionKind::LinkerInfo,
+                    name: ".drectve".into(),
+                    data: exports.into_bytes(),
+                    zeroed: 0,
+                    align: 1,
+                    relocs: vec![],
+                    group: None,
+                });
+            }
+        }
+        self.output.bytes = object::write(&object)?;
+        Ok(self.output)
+    }
 }
 
 impl Lower<'_, '_, '_> {

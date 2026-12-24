@@ -2,11 +2,11 @@ use super::low::{Compiled, Helper, PieceKind, Reference, Referent, Target};
 use super::object::*;
 use super::{unwind, x64};
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Unit {
     object: Object,
     merged: bool,
-    shared: Vec<(&'static str, SectionId)>,
+    shared: Vec<(String, SectionId)>,
     helpers: Vec<(Helper, SymbolId)>,
     common: [Option<u32>; 2],
 }
@@ -214,6 +214,10 @@ impl Unit {
 
     pub fn finish(self) -> Object {
         self.object
+    }
+
+    pub fn symbol_count(&self) -> usize {
+        self.object.symbols.len()
     }
 
     pub fn name(&self, symbol: SymbolId) -> &str {
@@ -451,7 +455,7 @@ impl Unit {
             }
         };
         if one && known.is_none() {
-            self.shared.push((name, id));
+            self.shared.push((name.to_owned(), id));
         }
         let section = &mut self.object.sections[id as usize];
         section.align = section.align.max(align);

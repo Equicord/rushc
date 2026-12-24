@@ -31,6 +31,7 @@ pub struct Program<'s> {
     pub index: Index,
     pub krate: CrateId,
     pub checked: Set<CrateId>,
+    pub used_type_id: bool,
     bodies: Map<Source, Rc<Body>>,
     ready: Map<Source, Rc<Body>>,
     built: Set<(ItemId, bool)>,
@@ -274,6 +275,7 @@ impl<'s> Program<'s> {
             index,
             krate,
             checked: Set::default(),
+            used_type_id: false,
             bodies: Map::default(),
             ready: Map::default(),
             built: Set::default(),
@@ -1112,6 +1114,7 @@ impl<'s> Program<'s> {
                             )))
                         }
                         ("core::intrinsics::type_id", []) => {
+                            self.used_type_id = true;
                             let target = strip(self.normal(params[0].ty()));
                             let to = subst(body.vars[call.dest.var as usize].ty, &args);
                             Local::from_const(self.unpack_bits(to, target.id() as u128 + 1)?)?

@@ -35,9 +35,11 @@ For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path 
 
 `rushc native --manifest-path Cargo.toml --locked --release` writes to `target/rushc-native/release`. It disables debug assertions and ordinary runtime overflow checks, folds integer constants, asks C build scripts for optimization level 3 and enables dead stripping at link time. This experimental profile has fixed settings. It does not implement Cargo's LTO or all project profile overrides.
 
-Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse parsed and resolved dependencies, the compiled build script and machine code for unchanged functions. It reruns the target's build script and checks the target again. A changed dependency invalidates the target's whole dependency snapshot.
+Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse resolved dependencies and the compiled build script. It reruns the target's build script and parses the target again.
 
-Set `RUSHC_TIMINGS=1` to print stage timings and reuse counts. Dependency snapshots can take hundreds of MiB per target. Removing `target/rushc-native` clears the native cache.
+For eligible edits inside non-generic free functions, Rushc checks and lowers just the changed bodies, then relinks the target. Changes to signatures, line positions, macros or required symbols can trigger a full pass. That pass can still reuse cached machine code. A dependency edit invalidates the target's dependency snapshot.
+
+Set `RUSHC_TIMINGS=1` to print stage timings and reuse counts. The `Bodies` count covers type checking and lowering. The `Functions` count covers machine code generation for the bodies sent to the backend. Dependency and object snapshots can take hundreds of MiB per target. Removing `target/rushc-native` clears the native cache.
 
 Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answers Cargo's compiler queries, builds and runs build scripts, and compiles reachable Rust code from source, including the standard library. Native dependencies can require additional C build tools. The first build needs access to the dependencies in both the workspace and standard library lockfiles.
 
