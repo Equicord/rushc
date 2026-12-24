@@ -417,32 +417,35 @@ impl<'a> Parser<'a> {
             } else if self.is_const_arg() {
                 args.push(Arg::Const(self.const_arg()?));
             } else {
-                let start = self.at;
-                let constraint = if self.is_name(0) {
-                    let segment = self.segment(false)?;
-                    if (self.is("=") && !self.is("==")) || (self.is(":") && !self.is("::")) {
-                        Some(segment)
-                    } else {
-                        self.at = start;
-                        None
-                    }
-                } else {
-                    None
-                };
-                args.push(match constraint {
-                    Some(segment) if self.eat("=") => {
-                        let term = if self.is_const_arg() {
-                            Term::Const(self.const_arg()?)
+                let ty = self.ty()?;
+                let constrained =
+                    (self.is("=") && !self.is("==")) || (self.is(":") && !self.is("::"));
+                args.push(match *ty.kind {
+                    TypeKind::Path(mut path)
+                        if constrained
+                            && !path.global
+                            && path.qself.is_none()
+                            && path.segments.len() == 1 =>
+                    {
+                        let segment = path.segments.remove(0);
+                        if self.eat(":") {
+                            Arg::Bound(segment, self.bounds()?)
                         } else {
-                            Term::Type(self.ty()?)
-                        };
-                        Arg::Equals(segment, term)
+                            self.at += 1;
+                            Arg::Equals(
+                                segment,
+                                if self.is_const_arg() {
+                                    Term::Const(self.const_arg()?)
+                                } else {
+                                    Term::Type(self.ty()?)
+                                },
+                            )
+                        }
                     }
-                    Some(segment) => {
-                        self.at += 1;
-                        Arg::Bound(segment, self.bounds()?)
-                    }
-                    None => Arg::Type(self.ty()?),
+                    kind => Arg::Type(Type {
+                        kind: Box::new(kind),
+                        at: ty.at,
+                    }),
                 });
             }
             if !self.eat(",") && !self.is(">") {
@@ -1983,7 +1986,7 @@ impl<'a> Parser<'a> {
                     self.group()?;
                 } else {
                     self.path(true)?;
-                    if self.eat("=") {
+                    if !self.is("=>") && self.eat("=") {
                         self.expr()?;
                     } else if matches!(self.kind(0), Some(Kind::Open(_))) {
                         self.group()?;
@@ -2748,6 +2751,14 @@ mod tests {
             ExprKind::Struct(..) => "struct".into(),
             other => format!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn deep_types_parse_in_linear_time() {
+        let text = format!("type A = {}B{};", "C<".repeat(100), ">".repeat(100));
+        let mut names = Interner::new();
+        let tokens = tokens(&text, &mut names).unwrap();
+        assert_eq!(Parser::new(&tokens).items().unwrap().len(), 1);
     }
 
     #[test]

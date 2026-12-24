@@ -50,7 +50,9 @@ words! {
     COMPILE_ERROR "compile_error" INCLUDE "include" GLOBAL_ASM "global_asm" BOOL "bool"
     CHAR "char" F16 "f16" F32 "f32" F64 "f64" F128 "f128" I8 "i8" I16 "i16" I32 "i32" I64 "i64"
     I128 "i128" ISIZE "isize" STR "str" U8 "u8" U16 "u16" U32 "u32" U64 "u64" U128 "u128"
-    USIZE "usize" EMPTY ""
+    USIZE "usize" ENV "env" PROC_MACRO "proc_macro" PROC_MACRO_DERIVE "proc_macro_derive"
+    PROC_MACRO_ATTRIBUTE "proc_macro_attribute"
+    LOCAL_INNER_MACROS "local_inner_macros" RECURSION_LIMIT "recursion_limit" EMPTY ""
 }
 
 impl Symbol {

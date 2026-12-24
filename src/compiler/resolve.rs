@@ -1,4 +1,5 @@
 use super::ast::*;
+use super::command::Options;
 use super::lexer::{Error, Kind};
 use super::macros::{Macro, Marks};
 use super::parser::{Parser, group_end, unit_end};
@@ -70,6 +71,7 @@ struct MacroData {
     params: Option<Range>,
     body: Range,
     reach: Reach,
+    local_inner: bool,
     builtin: Option<Symbol>,
     rules: Option<Rc<Macro>>,
 }
@@ -79,7 +81,10 @@ pub struct Crate {
     pub edition: u16,
     pub root: ModuleId,
     pub externs: HashMap<Symbol, CrateId>,
+    outside_prelude: HashMap<Symbol, CrateId>,
+    env: HashMap<String, String>,
     cfg: Cfg,
+    recursion_limit: u32,
     prelude: Option<ModuleId>,
     macro_prelude: HashMap<Symbol, MacroId>,
 }
@@ -134,6 +139,7 @@ struct Call {
 
 struct Expansion {
     krate: CrateId,
+    local_inner: bool,
 }
 
 struct File {
@@ -171,8 +177,6 @@ pub struct Session {
     pub problems: Vec<Problem>,
     fallback: bool,
 }
-
-const DEPTH_LIMIT: u32 = 128;
 
 pub fn unquote(literal: &str) -> Option<String> {
     let literal = literal.trim_start_matches(['b', 'c']);
@@ -279,24 +283,52 @@ impl Session {
 
     pub fn load(
         &mut self,
-        name: &str,
-        root: &FilePath,
-        edition: u16,
-        cfg: Cfg,
-        externs: HashMap<Symbol, CrateId>,
+        options: &Options,
+        target_cfg: &[String],
+        externs: &[(String, CrateId, bool)],
     ) -> CrateId {
         let krate = self.crates.len() as CrateId;
-        let name = self.interner.intern(name);
+        let name = self.interner.intern(&options.name);
         let module = self.module(None, krate, name, None);
+        let mut cfg = Cfg::new();
+        for line in target_cfg.iter().chain(&options.cfg) {
+            let (key, value) = match line.split_once('=') {
+                Some((key, value)) => (key, Some(value.trim_matches('"'))),
+                None => (line.as_str(), None),
+            };
+            let value = value.map(|value| self.interner.intern(value));
+            cfg.insert((self.interner.intern(key), value));
+        }
+        if options.test {
+            cfg.insert((word::TEST, None));
+        }
+        if options.crate_types.iter().any(|kind| kind == "proc-macro") {
+            cfg.insert((word::PROC_MACRO, None));
+        }
+        let mut in_prelude = HashMap::new();
+        let mut outside_prelude = HashMap::new();
+        for (name, id, prelude) in externs {
+            let name = self.interner.intern(name);
+            if *prelude {
+                in_prelude.insert(name, *id);
+            } else {
+                outside_prelude.insert(name, *id);
+            }
+        }
         self.crates.push(Crate {
             name,
-            edition,
+            edition: options.edition,
             root: module,
-            externs,
+            externs: in_prelude,
+            outside_prelude,
+            env: options.env.clone(),
             cfg,
+            recursion_limit: 128,
             prelude: None,
             macro_prelude: HashMap::new(),
         });
+        let root = options.root.as_path();
+        let edition = options.edition;
         let Some(buffer) = self.open_file(root, 0) else {
             return krate;
         };
@@ -316,15 +348,29 @@ impl Session {
                 .iter()
                 .any(|meta| tokens[meta.start as usize].symbol == word)
         };
-        let base = if has(word::NO_CORE) {
-            None
+        let limit = metas
+            .iter()
+            .map(|meta| &tokens[meta.start as usize..meta.end as usize])
+            .find(|meta| meta[0].symbol == word::RECURSION_LIMIT)
+            .and_then(|meta| self.string(meta.last())?.parse().ok());
+        if let Some(limit) = limit {
+            self.crates[krate as usize].recursion_limit = limit;
+        }
+        let implied: &[Symbol] = if has(word::NO_CORE) {
+            &[]
         } else if has(word::NO_STD) {
-            Some((word::CORE, "core"))
+            &[word::CORE]
         } else {
-            Some((word::STD, "std"))
+            &[word::CORE, word::STD]
         };
-        if let Some((base, _)) = base
-            && let Some(&base) = self.crates[krate as usize].externs.get(&base)
+        let data = &mut self.crates[krate as usize];
+        for name in implied {
+            if let Some(&id) = data.outside_prelude.get(name) {
+                data.externs.entry(*name).or_insert(id);
+            }
+        }
+        if let Some(base) = implied.last()
+            && let Some(&base) = data.externs.get(base)
         {
             self.use_macros(krate, base);
             let edition = self.interner.intern(&format!("rust_{edition}"));
@@ -719,8 +765,9 @@ impl Session {
                     let found = if target.text == word::SELF {
                         Some(krate)
                     } else {
-                        let externs = &self.crates[krate as usize].externs;
-                        externs.get(&target.text).copied()
+                        let data = &self.crates[krate as usize];
+                        let outside = data.outside_prelude.get(&target.text);
+                        data.externs.get(&target.text).or(outside).copied()
                     };
                     let Some(found) = found else {
                         let text = self.interner.text(target.text);
@@ -774,6 +821,10 @@ impl Session {
                             .map_or(name, |token| token.symbol)
                     });
                     let root = self.crates[krate as usize].root;
+                    let local_inner = meta(word::MACRO_EXPORT).is_some_and(|meta| {
+                        meta.iter()
+                            .any(|token| token.symbol == word::LOCAL_INNER_MACROS)
+                    });
                     let reach = if meta(word::MACRO_EXPORT).is_some() {
                         Reach::Public
                     } else {
@@ -787,6 +838,7 @@ impl Session {
                         params: None,
                         body: *body,
                         reach,
+                        local_inner,
                         builtin,
                         rules: None,
                     });
@@ -807,6 +859,7 @@ impl Session {
                         params: *params,
                         body: *body,
                         reach,
+                        local_inner: false,
                         builtin,
                         rules: None,
                     });
@@ -814,8 +867,10 @@ impl Session {
                     continue;
                 }
                 ItemKind::Macro(call) => {
+                    let mut path = call.path.segments.iter().map(|part| part.name).collect();
+                    self.anchor(&mut path);
                     let call = Call {
-                        path: call.path.segments.iter().map(|part| part.name).collect(),
+                        path,
                         global: call.path.global,
                         body: call.body,
                         buffer,
@@ -865,6 +920,32 @@ impl Session {
                 ItemKind::Impl(_) => {}
                 ItemKind::Fn(_) | ItemKind::Static { .. } => {
                     self.declare(module, Space::Values, name, Res::Item(id), reach);
+                    let exported = if let Some(derive) = meta(word::PROC_MACRO_DERIVE) {
+                        derive.get(2).map(|token| token.symbol)
+                    } else if meta(word::PROC_MACRO)
+                        .or(meta(word::PROC_MACRO_ATTRIBUTE))
+                        .is_some()
+                    {
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    if let Some(name) = exported {
+                        let new = self.macros.len() as MacroId;
+                        self.macros.push(MacroData {
+                            name,
+                            krate,
+                            buffer,
+                            params: None,
+                            body: Range { start: 0, end: 0 },
+                            reach: Reach::Public,
+                            local_inner: false,
+                            builtin: Some(word::PROC_MACRO),
+                            rules: None,
+                        });
+                        let root = self.crates[krate as usize].root;
+                        self.declare(root, Space::Macros, name, Res::Macro(new), Reach::Public);
+                    }
                 }
                 ItemKind::Const { .. } => {
                     if name != word::UNDERSCORE {
@@ -974,6 +1055,17 @@ impl Session {
             inline: false,
         };
         self.collect(items, buffer, module, scope, &place, depth)
+    }
+
+    fn anchor(&self, path: &mut Vec<Name>) {
+        let mark = path[0].mark;
+        if path.len() == 1 && mark != 0 {
+            let (_, expansion) = self.marks.parents[mark as usize - 1];
+            if self.expansions[expansion as usize].local_inner {
+                let text = word::DOLLAR_CRATE;
+                path.insert(0, Name { text, mark });
+            }
+        }
     }
 
     fn textual(
@@ -1287,38 +1379,18 @@ impl Session {
         changed
     }
 
-    fn expand(&mut self, call: Call, id: MacroId) {
+    fn expand(&mut self, mut call: Call, id: MacroId) {
         self.slots[call.slot] = Some(call.scope);
-        if call.depth > DEPTH_LIMIT {
+        let krate = self.modules[call.module as usize].krate;
+        if call.depth > self.crates[krate as usize].recursion_limit {
             self.problem(call.at, "this macro keeps expanding into itself");
             return;
         }
         let source = self.buffers[call.buffer as usize].clone();
         let input = &source[call.body.start as usize..call.body.end as usize];
-        let krate = self.modules[call.module as usize].krate;
         let output = match self.macros[id as usize].builtin {
-            Some(builtin) => self.builtin(builtin, krate, input, &call),
-            None => self.rules(id).and_then(|rules| {
-                let expansion = self.expansions.len() as u32;
-                let data = &self.macros[id as usize];
-                self.expansions.push(Expansion { krate: data.krate });
-                let at = Token {
-                    kind: Kind::Ident,
-                    joint: false,
-                    symbol: data.name,
-                    start: call.at,
-                    mark: 0,
-                };
-                let edition = self.crates[data.krate as usize].edition;
-                rules.expand(
-                    input,
-                    at,
-                    edition,
-                    expansion,
-                    &mut self.interner,
-                    &mut self.marks,
-                )
-            }),
+            Some(builtin) => self.builtin(builtin, krate, input, &mut call),
+            None => self.apply(id, input, call.at),
         };
         let parsed = output.and_then(|output| {
             let buffer = self.buffer(output);
@@ -1347,6 +1419,113 @@ impl Session {
         }
     }
 
+    fn apply(&mut self, id: MacroId, input: &[Token], at: u32) -> Result<Vec<Token>, Error> {
+        let rules = self.rules(id)?;
+        let expansion = self.expansions.len() as u32;
+        let data = &self.macros[id as usize];
+        self.expansions.push(Expansion {
+            krate: data.krate,
+            local_inner: data.local_inner,
+        });
+        let at = Token {
+            kind: Kind::Ident,
+            joint: false,
+            symbol: data.name,
+            start: at,
+            mark: 0,
+        };
+        let edition = self.crates[data.krate as usize].edition;
+        rules.expand(
+            input,
+            at,
+            edition,
+            expansion,
+            &mut self.interner,
+            &mut self.marks,
+        )
+    }
+
+    fn constant_text(&mut self, input: &[Token], call: &Call) -> Result<String, Error> {
+        let fail = |at: u32, message| Err(Error { at, message });
+        let Some(first) = input.first() else {
+            return fail(call.at, "expected a string here");
+        };
+        if first.kind == Kind::Open(0) {
+            return self.constant_text(&input[1..group_end(input, 0) - 1], call);
+        }
+        let mut path = Vec::new();
+        let mut at = 0;
+        let global = first.kind == Kind::Punct(b':');
+        while let Some(token) = input.get(at) {
+            match token.kind {
+                Kind::Ident | Kind::RawIdent => path.push(Name {
+                    text: token.symbol,
+                    mark: token.mark,
+                }),
+                Kind::Punct(b':') => {}
+                _ => break,
+            }
+            at += 1;
+        }
+        if path.is_empty() {
+            let text = self.interner.text(first.symbol);
+            return match first.kind {
+                Kind::Str => unquote(text),
+                Kind::Char => unquote(&format!("\"{}\"", text.trim_matches('\''))),
+                Kind::Int | Kind::Float => Some(text.replace('_', "")),
+                _ => None,
+            }
+            .map_or_else(|| fail(first.start, "expected a string here"), Ok);
+        }
+        if input.get(at).map(|token| token.kind) != Some(Kind::Punct(b'!')) || at + 1 >= input.len()
+        {
+            if path.len() == 1 && matches!(first.symbol, word::TRUE | word::FALSE) {
+                return Ok(self.interner.text(first.symbol).into());
+            }
+            return fail(first.start, "expected a string here");
+        }
+        self.anchor(&mut path);
+        let found = match self.textual(global, &path, call.scope) {
+            Ok(Some(id)) => Some(id),
+            _ => match self.path(call.module, global, &path, Space::Macros) {
+                Ok(Entry {
+                    res: Res::Macro(id),
+                    ..
+                }) => Some(id),
+                _ => None,
+            },
+        };
+        let Some(id) = found else {
+            return fail(first.start, "no macro with this name");
+        };
+        let inner = &input[at + 2..group_end(input, at + 1) - 1];
+        match self.macros[id as usize].builtin {
+            None => {
+                let output = self.apply(id, inner, first.start)?;
+                self.constant_text(&output, call)
+            }
+            Some(word::CONCAT) => {
+                let mut text = String::new();
+                let mut at = 0;
+                while at < inner.len() {
+                    let end = comma(inner, at);
+                    text += &self.constant_text(&inner[at..end], call)?;
+                    at = end + 1;
+                }
+                Ok(text)
+            }
+            Some(word::ENV) => {
+                let key = self.constant_text(&inner[..comma(inner, 0)], call)?;
+                let krate = self.modules[call.module as usize].krate;
+                match self.crates[krate as usize].env.get(&key) {
+                    Some(value) => Ok(value.clone()),
+                    None => fail(first.start, "this environment variable isn't set"),
+                }
+            }
+            Some(_) => fail(first.start, "this macro can't be used as a string here yet"),
+        }
+    }
+
     fn rules(&mut self, id: MacroId) -> Result<Rc<Macro>, Error> {
         let data = &self.macros[id as usize];
         if let Some(rules) = &data.rules {
@@ -1365,7 +1544,7 @@ impl Session {
         builtin: Symbol,
         krate: CrateId,
         input: &[Token],
-        call: &Call,
+        call: &mut Call,
     ) -> Result<Vec<Token>, Error> {
         match builtin {
             word::CFG_SELECT => {
@@ -1406,21 +1585,23 @@ impl Session {
                 })
             }
             word::COMPILE_ERROR => {
-                let text = self.string(input.first()).unwrap_or_default();
+                let text = self.constant_text(input, call)?;
                 self.problem(call.at, text);
                 Ok(Vec::new())
             }
             word::INCLUDE => {
-                let Some(path) = self.string(input.first()) else {
-                    return Err(Error {
-                        at: call.at,
-                        message: "include needs a plain string for now",
-                    });
+                let path = self.constant_text(input, call)?;
+                let path = call.place.file_dir.join(path);
+                let Some(buffer) = self.open_file(&path, call.at) else {
+                    return Ok(Vec::new());
                 };
-                match self.open_file(&call.place.file_dir.join(path), call.at) {
-                    Some(buffer) => Ok(self.buffers[buffer as usize].to_vec()),
-                    None => Ok(Vec::new()),
-                }
+                let dir = path.parent().unwrap_or(FilePath::new("")).to_path_buf();
+                call.place = Place {
+                    file_dir: dir.clone(),
+                    own_dir: dir,
+                    inline: false,
+                };
+                Ok(self.buffers[buffer as usize].to_vec())
             }
             word::GLOBAL_ASM => Ok(Vec::new()),
             _ => Err(Error {
@@ -1449,24 +1630,14 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn cfg(session: &mut Session, extra: &[&str]) -> Cfg {
+    fn cfg() -> Vec<String> {
         let output = Command::new("rustc")
             .args(["--print", "cfg"])
             .env("RUSTC_BOOTSTRAP", "1")
             .output()
             .unwrap();
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .chain(extra.iter().copied())
-            .map(|line| match line.split_once('=') {
-                Some((key, value)) => {
-                    let value = session.interner.intern(value.trim_matches('"'));
-                    (session.interner.intern(key), Some(value))
-                }
-                None => (session.interner.intern(line), None),
-            })
-            .collect()
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().map(String::from).collect()
     }
 
     fn listing(session: &Session, krate: CrateId) -> HashMap<String, usize> {
@@ -1510,6 +1681,46 @@ mod tests {
         found
     }
 
+    fn compare(
+        session: &mut Session,
+        krate: CrateId,
+        options: &Options,
+        cfg: &[String],
+        externs: &[(String, CrateId, bool)],
+    ) -> (usize, usize) {
+        let ours = listing(session, krate);
+        let krate = session.load(options, cfg, externs);
+        let problems = std::mem::take(&mut session.problems);
+        for problem in problems.iter().take(3) {
+            println!(
+                "  expanded: {}: {}",
+                session.location(problem.at),
+                problem.message
+            );
+        }
+        let theirs = listing(session, krate);
+        let mut names: Vec<_> = ours.keys().chain(theirs.keys()).collect();
+        names.sort();
+        names.dedup();
+        let total = theirs.values().sum();
+        let mut wrong = 0;
+        for key in names {
+            let count = |list: &HashMap<String, usize>| list.get(key).copied().unwrap_or(0);
+            let (left, right) = (count(&ours), count(&theirs));
+            if left != right {
+                wrong += left.abs_diff(right);
+                println!("  differs {key}: ours {left}, rustc {right}");
+            }
+        }
+        if wrong > 0 {
+            println!(
+                "{}: {total} items from rustc, {wrong} differences",
+                options.name
+            );
+        }
+        (total, wrong)
+    }
+
     fn on_big_stack(work: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(256 << 20)
@@ -1533,14 +1744,18 @@ mod tests {
             let sysroot = PathBuf::from(rustc(&["--print", "sysroot"]).trim());
             let library = sysroot.join("lib/rustlib/src/rust/library");
             let mut session = Session::new();
-            let mut externs = HashMap::new();
+            let cfg = cfg();
+            let mut externs = Vec::new();
             for name in ["core", "alloc"] {
-                let cfg = cfg(&mut session, &[]);
-                let root = library.join(name).join("src/lib.rs");
+                let mut options = Options {
+                    name: name.into(),
+                    root: library.join(name).join("src/lib.rs"),
+                    edition: 2024,
+                    ..Options::default()
+                };
                 let start = Instant::now();
                 let (items, modules) = (session.items.len(), session.modules.len());
-                let krate = session.load(name, &root, 2024, cfg, externs.clone());
-                externs.insert(session.interner.intern(name), krate);
+                let krate = session.load(&options, &cfg, &externs);
                 println!(
                     "{name}: {:?}, {} items, {} modules, {} macro calls so far, {} problems",
                     start.elapsed(),
@@ -1554,39 +1769,116 @@ mod tests {
                     let place = place.rsplit_once("library").map_or(&*place, |(_, end)| end);
                     println!("  {place}: {}", problem.message);
                 }
+                externs.push((name.into(), krate, true));
                 let Some(expanded) = std::env::var_os("RUSHC_EXPANDED") else {
                     continue;
                 };
-                let ours = listing(&session, krate);
-                let expanded = PathBuf::from(expanded).join(name).with_extension("rs");
-                let mut plain = externs.clone();
-                plain.remove(&session.interner.intern(name));
-                let cfg = self::cfg(&mut session, &[]);
-                let krate = session.load(name, &expanded, 2024, cfg, plain);
-                let problems = std::mem::take(&mut session.problems);
-                for problem in problems.iter().take(10) {
-                    println!(
-                        "  expanded: {}: {}",
-                        session.location(problem.at),
-                        problem.message
-                    );
+                options.root = PathBuf::from(expanded).join(name).with_extension("rs");
+                compare(&mut session, krate, &options, &cfg, &externs);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "resolves every crate cargo built, from the calls saved in RUSHC_CALLS"]
+    fn recorded_calls() {
+        on_big_stack(|| {
+            let cfg = cfg();
+            let mut session = Session::new();
+            let mut built: HashMap<String, CrateId> = HashMap::new();
+            let stem = |path: &FilePath| {
+                let stem = path.file_stem().unwrap().to_string_lossy();
+                stem.strip_prefix("lib").unwrap_or(&stem).to_string()
+            };
+            let folder = std::env::var_os("RUSHC_CALLS").unwrap();
+            let mut calls: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            calls.sort_by_cached_key(|call| {
+                let text = std::fs::read_to_string(call).unwrap();
+                let library = text.contains("force-unstable-if-unmarked");
+                (!library || text.contains("build_script"), call.clone())
+            });
+            let start = Instant::now();
+            let (mut clean, mut lost, mut total, mut wrong) = (0, 0, 0, 0);
+            for call in &calls {
+                let text = std::fs::read_to_string(call).unwrap();
+                let lines = |key: &'static str| {
+                    text.lines()
+                        .filter_map(move |line| line.split_once('\t'))
+                        .filter(move |line| line.0 == key)
+                        .map(|line| line.1.to_string())
+                };
+                let mut options = Options::parse(lines("arg")).unwrap();
+                if options.root == FilePath::new("-") {
+                    continue;
                 }
-                let theirs = listing(&session, krate);
-                let mut names: Vec<_> = ours.keys().chain(theirs.keys()).collect();
-                names.sort();
-                names.dedup();
-                let total: usize = theirs.values().sum();
-                let mut wrong = 0;
-                for key in names {
-                    let count = |list: &HashMap<String, usize>| list.get(key).copied().unwrap_or(0);
-                    let (left, right) = (count(&ours), count(&theirs));
-                    if left != right {
-                        wrong += left.abs_diff(right);
-                        println!("  differs {key}: ours {left}, rustc {right}");
+                options.root = PathBuf::from(lines("cwd").next().unwrap()).join(&options.root);
+                options.env = lines("env")
+                    .filter_map(|line| {
+                        let (key, value) = line.split_once('=')?;
+                        Some((key.to_string(), value.to_string()))
+                    })
+                    .collect();
+                let mut externs = Vec::new();
+                for known in ["core", "alloc", "std", "proc_macro"] {
+                    if let Some(&id) = built.get(known) {
+                        externs.push((known.to_string(), id, false));
                     }
                 }
-                println!("{name}: {total} items from rustc, {wrong} differences");
+                for wanted in &options.externs {
+                    let id = match &wanted.path {
+                        Some(path) => built.get(&stem(path)),
+                        None => built.get(&wanted.name),
+                    };
+                    match id {
+                        Some(&id) => externs.push((wanted.name.clone(), id, wanted.in_prelude)),
+                        None => println!("{}: {} isn't loaded", options.name, wanted.name),
+                    }
+                }
+                let began = Instant::now();
+                let krate = session.load(&options, &cfg, &externs);
+                if began.elapsed().as_millis() > 100 {
+                    println!("{}: took {:?}", options.name, began.elapsed());
+                }
+                let suffix = options
+                    .codegen
+                    .iter()
+                    .find_map(|value| value.strip_prefix("extra-filename="))
+                    .unwrap_or_default();
+                built.insert(format!("{}{suffix}", options.name), krate);
+                if ["core", "alloc", "std", "proc_macro"].contains(&options.name.as_str()) {
+                    built.insert(options.name.clone(), krate);
+                }
+                if let Some(expanded) = std::env::var_os("RUSHC_EXPANDED") {
+                    let problems = std::mem::take(&mut session.problems);
+                    let file = call.with_extension("rs");
+                    options.root = PathBuf::from(expanded).join(file.file_name().unwrap());
+                    let (items, different) = compare(&mut session, krate, &options, &cfg, &externs);
+                    total += items;
+                    wrong += different;
+                    session.problems = problems;
+                }
+                let problems = std::mem::take(&mut session.problems);
+                clean += problems.is_empty() as usize;
+                lost += problems.len();
+                if !problems.is_empty() {
+                    println!("{}: {} problems", options.name, problems.len());
+                }
+                for problem in problems.iter().take(6) {
+                    println!("  {}: {}", session.location(problem.at), problem.message);
+                }
             }
+            println!(
+                "{} crates in {:?}, {clean} without problems, {lost} problems, {} items, {} modules, {} macro calls",
+                calls.len(),
+                start.elapsed(),
+                session.items.len(),
+                session.modules.len(),
+                session.expansions.len()
+            );
+            println!("{total} items from rustc, {wrong} differences");
         });
     }
 }
