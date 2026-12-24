@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod assembler;
 mod ast;
 mod command;
 mod derive;
