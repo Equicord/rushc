@@ -37,7 +37,9 @@ For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path 
 
 Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse resolved dependencies and the compiled build script. It reruns the target's build script and parses the target again.
 
-Rushc can recheck an edited function, method or trait default once and lower each of its compiled specializations, including type and const generics. It also checks edited bodies with no callers. If any specialization cannot be restored, for example because its type arguments include a closure, Rushc runs a full pass. Changes to signatures, line positions, macros or required symbols can also trigger a full pass. That pass can still reuse cached machine code. A dependency edit invalidates the target's dependency snapshot.
+Rushc can recheck an edited function, method or trait default once and lower each compiled specialization. This includes type and const generics, calls to newly reached local functions and many expression macros. For closure arguments it rechecks the enclosing function to recover the closure type. It also checks edited bodies with no callers.
+
+For simple private functions, a signature change also rechecks direct callers. Indirect calls, edits to closure definitions, macros that declare items, changes to line positions and unsupported specializations can trigger a full pass. That pass can still reuse cached machine code. A dependency edit invalidates the target's dependency snapshot.
 
 Set `RUSHC_TIMINGS=1` to print stage timings and reuse counts. The `Bodies` line counts source bodies checked, then compiled instances lowered and reused. The `Functions` count covers machine code generation for the bodies sent to the backend. Dependency and object snapshots can take hundreds of MiB per target. Removing `target/rushc-native` clears the native cache.
 

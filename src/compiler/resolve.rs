@@ -180,6 +180,12 @@ pub struct Expansion {
     local_inner: bool,
 }
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BodyHash {
+    pub signature: Option<u64>,
+    pub body: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct File {
     buffer: BufferId,
@@ -220,6 +226,7 @@ pub enum Miss {
 pub struct Session {
     #[serde(skip)]
     pub late_inputs: Option<HashMap<PathBuf, Option<u64>>>,
+    pub body_items: HashSet<ItemId>,
     included: HashSet<PathBuf>,
     pub interner: Interner,
     pub marks: Marks,
@@ -333,7 +340,7 @@ impl Session {
         }
     }
 
-    pub fn body_hashes(&self, krate: CrateId, stamp: u64) -> (u64, HashMap<ItemId, u64>) {
+    pub fn body_hashes(&self, krate: CrateId, stamp: u64) -> (u64, HashMap<ItemId, BodyHash>) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
         stamp.hash(&mut hash);
@@ -374,7 +381,7 @@ impl Session {
                     .iter()
                     .any(|m| self.interner.text(tokens[m.start as usize].symbol) == "define_opaque")
                 || tokens[start..end].iter().any(|t| {
-                    matches!(t.kind, Kind::Punct(b'#' | b'!'))
+                    matches!(t.kind, Kind::Punct(b'#'))
                         || matches!(
                             self.interner.text(t.symbol),
                             "impl"
@@ -393,7 +400,33 @@ impl Session {
             {
                 continue;
             }
+            let mut first = start;
+            if data.parent.is_none()
+                && matches!(data.item.vis, Vis::Private)
+                && data.item.attrs.is_empty()
+                && self.interner.text(data.item.name.text) != "main"
+                && !f.is_extern
+                && f.generics.params.is_empty()
+                && f.generics.clauses.is_empty()
+                && self.assemblies.is_empty()
+            {
+                let head = data.item.at as usize;
+                if let Some(open) = (head..start).find(|&i| tokens[i].kind == Kind::Open(b'('))
+                    && tokens[open..start].iter().all(|t| {
+                        matches!(
+                            t.kind,
+                            Kind::Ident
+                                | Kind::Punct(b':' | b',' | b'-' | b'>')
+                                | Kind::Open(b'(')
+                                | Kind::Close(b')')
+                        )
+                    })
+                {
+                    first = open;
+                }
+            }
             by_file.entry(data.buffer).or_default().push((
+                tokens[first].start,
                 tokens[start].start,
                 tokens[end].start,
                 id as ItemId,
@@ -410,15 +443,17 @@ impl Session {
             file.path.hash(&mut hash);
             spans.sort_unstable();
             let mut from = 0;
-            for (start, end, id) in spans {
+            for (first, start, end, id) in spans {
+                let first = (first - file.base) as usize;
                 let start = (start - file.base) as usize;
                 let end = (end - file.base) as usize + 1;
-                if start < from {
+                if first < from {
                     continue;
                 }
-                file.text[from..start].hash(&mut hash);
+                file.text[from..first].hash(&mut hash);
                 id.hash(&mut hash);
-                let block = &file.text[start..end];
+                (first == start).hash(&mut hash);
+                let block = &file.text[first..end];
                 block.matches('\n').count().hash(&mut hash);
                 if !file.text[end..]
                     .split('\n')
@@ -435,7 +470,14 @@ impl Session {
                         .count()
                         .hash(&mut hash);
                 }
-                bodies.insert(id, input_hash(block.as_bytes()));
+                bodies.insert(
+                    id,
+                    BodyHash {
+                        signature: (first != start)
+                            .then(|| input_hash(&file.text.as_bytes()[first..start])),
+                        body: input_hash(&file.text.as_bytes()[start..end]),
+                    },
+                );
                 from = end;
             }
             file.text[from..].hash(&mut hash);

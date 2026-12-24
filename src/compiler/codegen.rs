@@ -644,7 +644,7 @@ impl Module<'_, '_> {
             override_name
                 .unwrap_or_else(|| types.session.interner.text(types.name(item)).to_owned())
         } else {
-            format!("rushc_{}_{}", item, self.symbols.len())
+            format!("rushc_{}_{}", item, self.unit.symbol_count())
         };
         if external
             && !matches!(
@@ -1253,9 +1253,10 @@ pub fn generate(
             let defer = plan.as_ref().is_some_and(|plan| {
                 matches!(source, Source::Item(item) if plan.bodies.contains_key(&item))
                     && module.unit.symbol_count() - before == module.pending.len() - pending
-                    && module.pending[pending..].iter().all(
-                        |(source, _)| matches!(source, Source::Item(item) if *item < plan.limit),
-                    )
+                    && module.pending[pending..].iter().all(|(source, _)| {
+                        matches!(source, Source::Item(item) if *item < plan.limit)
+                            || matches!(source, Source::Closure(_))
+                    })
             });
             backend.submit(&mut module.unit, symbol, function, name, defer)?;
             compiled_count += 1;

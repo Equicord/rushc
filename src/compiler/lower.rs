@@ -107,7 +107,11 @@ impl Session {
         if let Some(found) = self.bodies.get(&id) {
             return found.clone();
         }
+        let before = (self.items.len(), self.assemblies.len());
         let made = self.lower_body(id).map(Rc::new);
+        if before != (self.items.len(), self.assemblies.len()) {
+            self.body_items.insert(id);
+        }
         self.bodies.insert(id, made.clone());
         made
     }

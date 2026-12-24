@@ -635,7 +635,8 @@ fn native_incremental_bodies() {
         ("17", "4", 28, true),
         ("18", "4", 29, false),
         ("19", "4", 30, false),
-        ("other()", "4", 30, false),
+        ("other()", "4", 30, true),
+        ("other()", "5", 31, true),
     ] {
         if value == "16" {
             fs::write(&delta, [7]).unwrap();
@@ -666,7 +667,11 @@ fn main() -> i32 {{ value() + extra() + include_bytes!("delta")[0] as i32 }}
         }
         assert_eq!(log.contains("Bodies:"), reused, "{value} {log}");
         if reused {
-            let changed = if value == "15" { 2 } else { 1 };
+            let changed = if value == "15" || (value == "other()" && extra == "4") {
+                2
+            } else {
+                1
+            };
             assert!(
                 log.contains(&format!("Bodies: {changed} checked, {changed} lowered")),
                 "{value} {log}"
@@ -741,7 +746,7 @@ fn main() -> i32 {
         ("T { arg }", "T { return arg }", 42, Some(0)),
         ("T { return arg }", "T { false }", 42, None),
         ("T { false }", "T { arg }", 42, Some(0)),
-        ("_: T) -> i32 { 0 }", "_: T) -> i32 { 2 }", 46, None),
+        ("_: T) -> i32 { 0 }", "_: T) -> i32 { 2 }", 46, Some(2)),
         ("T: Copy> Pair", "T: Copy + Sized> Pair", 46, None),
     ] {
         assert!(src.contains(from));
@@ -752,8 +757,93 @@ fn main() -> i32 {
         assert_eq!(output.status.success(), !to.contains("false"), "{to} {log}");
         assert_eq!(log.contains("Bodies:"), count.is_some(), "{to} {log}");
         if let Some(count) = count {
+            let checked = if to.starts_with("_:") { 2 } else { 1 };
             assert!(
-                log.contains(&format!("Bodies: 1 checked, {count} lowered")),
+                log.contains(&format!("Bodies: {checked} checked, {count} lowered")),
+                "{to} {log}"
+            );
+        }
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(expected),
+            "{to} {log}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
+fn native_incremental_dependencies() {
+    let dir = std::env::temp_dir().join(format!("rushc-dependencies-{}", std::process::id()));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='dependencies'\nversion='0.0.1'\nedition='2024'",
+    )
+    .unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
+    compile
+        .current_dir(&dir)
+        .env("RUSTC", dir.join("missing-rustc"))
+        .env("RUSHC_TIMINGS", "1")
+        .args(["native", "--manifest-path", "Cargo.toml", "--offline"]);
+    let exe = dir.join(format!(
+        "target/rushc-native/dependencies{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let mut src = r#"
+macro_rules! number { ($n:expr) => { $n } }
+macro_rules! nested { () => {{ fn inner() -> i32 { 1 } inner() }} }
+fn edit(n: u8) -> i32 { n as i32 }
+fn caller() -> i32 { edit(5) }
+fn macro_value() -> i32 { number!(1) }
+fn identity<T>(t: T) -> T { t }
+fn apply<F: Fn(i32) -> i32>(f: F) -> i32 { f(2) }
+fn callbacks() -> i32 {
+    let captured = 3;
+    apply(|x| x + captured) + apply(|x| x)
+}
+fn main() -> i32 { caller() + macro_value() + callbacks() }
+"#
+    .to_owned();
+    for (from, to, expected, counts) in [
+        ("", "", 13, None),
+        ("number!(1)", "number!(4)", 16, Some((1, 1))),
+        (
+            "number!(4)",
+            "if !false { number!(5) } else { 0 }",
+            17,
+            Some((1, 1)),
+        ),
+        ("n: u8", "n: u64", 17, Some((2, 2))),
+        ("n: u64", "n: bool", 17, None),
+        ("n: bool", "n: i32", 17, Some((2, 2))),
+        ("edit(5)", "edit(identity(7))", 19, Some((2, 2))),
+        ("identity(7)", "identity(9u8) as i32", 21, Some((2, 2))),
+        ("f(2)", "f(4)", 25, Some((2, 2))),
+        ("x + captured", "x - captured", 19, None),
+        ("f(4)", "f(5)", 21, Some((2, 2))),
+        ("number!(5)", "nested!()", 17, None),
+        ("nested!()", "number!(6)", 22, None),
+        (
+            "edit(identity(9u8) as i32)",
+            "{ let f = edit; f(9) }",
+            22,
+            Some((1, 1)),
+        ),
+        ("n: i32", "n: u8", 22, None),
+    ] {
+        assert!(src.contains(from));
+        src = src.replacen(from, to, 1);
+        fs::write(dir.join("src/main.rs"), &src).unwrap();
+        let output = compile.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), to != "n: bool", "{to} {log}");
+        assert_eq!(log.contains("Bodies:"), counts.is_some(), "{to} {log}");
+        if let Some((checked, lowered)) = counts {
+            assert!(
+                log.contains(&format!("Bodies: {checked} checked, {lowered} lowered")),
                 "{to} {log}"
             );
         }
