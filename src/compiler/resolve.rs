@@ -2371,6 +2371,7 @@ mod tests {
     use super::super::ty::{Flags, FnItem, Ty, TyKind};
     use super::*;
     use crate::compiler::collect::Types;
+    use crate::compiler::elaborate;
     use crate::compiler::hir;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -2409,7 +2410,13 @@ mod tests {
     ) {
         let env = solver.env(item);
         let mut found = made.problems;
-        for body in &made.bodies {
+        let elaborated = std::env::var_os("RUSHC_DROPS").is_some();
+        let mut bodies = made.bodies;
+        for body in &mut bodies {
+            if elaborated {
+                elaborate::drops(solver, env, body);
+            }
+            let body = &*body;
             *blocks += body.blocks.len();
             if std::env::var_os("RUSHC_MIR").is_some() {
                 *mirs.entry(solver.types.crate_of(item)).or_default() += &list_mir(solver, body);
@@ -2425,7 +2432,7 @@ mod tests {
             found.extend(list.map(|text| (body.vars[0].span, text)));
         }
         if std::env::var_os("RUSHC_SHOW").is_some() {
-            for body in &made.bodies {
+            for body in &bodies {
                 println!("{}", body.show(solver));
             }
         }

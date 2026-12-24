@@ -19,6 +19,7 @@ pub enum Source {
     Inline(ItemId, ExprId),
     Default(ItemId, u32),
     Discriminant(ItemId, u32),
+    Drop(Ty),
 }
 
 #[derive(Debug)]
@@ -328,7 +329,59 @@ impl Operand {
     }
 }
 
+impl Value {
+    pub fn operands(&self, visit: &mut dyn FnMut(&Operand)) {
+        match self {
+            Value::Use(operand)
+            | Value::Repeat(operand, _)
+            | Value::Cast(_, operand, _)
+            | Value::Unary(_, operand) => visit(operand),
+            Value::Binary(_, left, right) | Value::Checked(_, left, right) => {
+                visit(left);
+                visit(right);
+            }
+            Value::Make(_, operands) => operands.iter().for_each(visit),
+            Value::Ref(..)
+            | Value::Raw(..)
+            | Value::ThreadLocal(_)
+            | Value::Variant(_)
+            | Value::Discriminant(_)
+            | Value::Offset(..) => {}
+        }
+    }
+}
+
 impl End {
+    pub fn operands(&self, visit: &mut dyn FnMut(&Operand)) {
+        match self {
+            End::Switch { value, .. } => visit(value),
+            End::Assert { cond, failure, .. } => {
+                visit(cond);
+                if let Failure::Bounds { len, index } = &**failure {
+                    visit(len);
+                    visit(index);
+                }
+            }
+            End::Call(call) => {
+                visit(&call.func);
+                call.args.iter().for_each(visit);
+            }
+            End::Asm(asm) => {
+                for (_, operand) in &asm.operands {
+                    if let AsmOperand::In(_, value) | AsmOperand::InOut(_, _, value, _) = operand {
+                        visit(value);
+                    }
+                }
+            }
+            End::Open
+            | End::Goto(_)
+            | End::Return
+            | End::Unreachable
+            | End::Resume
+            | End::Drop { .. } => {}
+        }
+    }
+
     pub fn targets(&self, visit: &mut dyn FnMut(BlockId)) {
         let unwind = match self {
             End::Open | End::Return | End::Unreachable | End::Resume => return,
@@ -430,6 +483,14 @@ impl Body {
                     }
                 }
             });
+            if let Some(unwind) = end.unwind_mut()
+                && let Unwind::To(pad) = *unwind
+                && let Block { stmts, end, .. } = &self.blocks[pad as usize]
+                && stmts.is_empty()
+                && matches!(end, End::Resume)
+            {
+                *unwind = Unwind::Continue;
+            }
             self.blocks[index].end = end;
         }
         let mut order = vec![0];
