@@ -496,7 +496,11 @@ impl Rule {
                     threads = next;
                 }
                 (&[(slot, pc, last)], true) => {
-                    let length = Parser::new(&input[at..]).fragment(self.slots[slot].fragment)?;
+                    let fragment = match self.slots[slot].fragment {
+                        word::PAT if edition < 2021 => word::PAT_PARAM,
+                        other => other,
+                    };
+                    let length = Parser::new(&input[at..]).fragment(fragment)?;
                     log.push((Event::Bind(slot, at, at + length), last));
                     threads.push((pc, log.len() - 1));
                     at += length;

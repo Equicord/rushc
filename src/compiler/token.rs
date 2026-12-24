@@ -11,6 +11,10 @@ pub struct Name {
 }
 
 impl Name {
+    pub fn plain(text: Symbol) -> Name {
+        Name { text, mark: 0 }
+    }
+
     pub const NONE: Name = Name {
         text: word::EMPTY,
         mark: 0,
@@ -58,7 +62,24 @@ words! {
     RUSTC_MACRO_TRANSPARENCY "rustc_macro_transparency" CLONE_TRAIT "Clone" COPY_TRAIT "Copy"
     DEBUG_TRAIT "Debug" DEFAULT_TRAIT "Default" EQ_TRAIT "Eq" HASH_TRAIT "Hash" ORD_TRAIT "Ord"
     PARTIAL_EQ_TRAIT "PartialEq" PARTIAL_ORD_TRAIT "PartialOrd" REPR "repr" PACKED "packed" DERIVE_CRATE "__derive_crate"
-    CONST_PARAM_TY "ConstParamTy"
+    CONST_PARAM_TY "ConstParamTy" DERIVE_CONST "derive_const" FORMAT_ARGS "format_args"
+    FORMAT_ARGS_NL "format_args_nl" CONST_FORMAT_ARGS "const_format_args" CONCAT_BYTES "concat_bytes"
+    STRINGIFY "stringify" LINE "line" COLUMN "column" FILE "file" MODULE_PATH "module_path"
+    OPTION_ENV "option_env" INCLUDE_STR "include_str" INCLUDE_BYTES "include_bytes" ASM "asm"
+    NAKED_ASM "naked_asm" CORE_PANIC "core_panic" STD_PANIC "std_panic" UNREACHABLE "unreachable"
+    ASSERT "assert" PATTERN_TYPE "pattern_type" IS "is" NULL "null" OUT "out" LATEOUT "lateout"
+    INOUT "inout" INLATEOUT "inlateout" SYM "sym" LABEL "label" OPTIONS "options"
+    CLOBBER_ABI "clobber_abi" OFFSET_OF "offset_of" TYPE_ASCRIBE "type_ascribe" DEREF "deref"
+    WRAP_BINDER "wrap_binder" UNWRAP_BINDER "unwrap_binder" STATIC_LIFETIME "'static"
+    ANONYMOUS_LIFETIME "'_" START "start" END "end" NEW "new" ARGS "args" SOME "Some" NONE "None"
+    INTO_ITER "into_iter" NEXT "next" BRANCH "branch" FROM_RESIDUAL "from_residual"
+    FROM_OUTPUT "from_output" FROM_YEET "from_yeet" INTO_TRY_TYPE "into_try_type" ZERO "0"
+    BREAK_VARIANT "Break" CONTINUE_VARIANT "Continue" RANGE "Range" RANGE_FROM "RangeFrom"
+    RANGE_FULL "RangeFull" RANGE_TO "RangeTo" RANGE_TO_INCLUSIVE "RangeToInclusive"
+    RANGE_INCLUSIVE_NEW "range_inclusive_new" FORMAT_ARGUMENTS "format_arguments"
+    FORMAT_ARGUMENT "format_argument" FROM_STR "from_str" FROM_USIZE "from_usize"
+    OUTPUT "Output" PIN "pin" PANIC "panic" FIELD_OF "field_of" LOG_SYNTAX "log_syntax"
+    TRACE_MACROS "trace_macros"
 }
 
 impl Symbol {

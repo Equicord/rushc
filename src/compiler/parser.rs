@@ -289,6 +289,7 @@ impl<'a> Parser<'a> {
     }
 
     fn segment(&mut self, expression: bool) -> Parse<Segment> {
+        let at = self.at as u32;
         let name = match self.word(0) {
             word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE | word::DOLLAR_CRATE => {
                 self.at += 1;
@@ -321,7 +322,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-        Ok(Segment { name, args })
+        Ok(Segment { name, at, args })
     }
 
     fn path(&mut self, expression: bool) -> Parse<Path> {
@@ -999,6 +1000,12 @@ impl<'a> Parser<'a> {
             PatKind::Wild
         } else if self.eat_word(word::BOX) {
             PatKind::Box(self.pat_no_or()?)
+        } else if self.word(0) == word::BUILTIN && self.is_at(1, "#") {
+            self.at += 3;
+            self.open(b'(', "expected ( here")?;
+            let inner = self.pat()?;
+            self.close()?;
+            PatKind::Deref(inner)
         } else if matches!(self.word(0), word::REF | word::MUT) {
             let outer_mut = self.eat_word(word::MUT);
             let by_ref = self.eat_word(word::REF);
@@ -1932,6 +1939,172 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    pub fn whole_expr(&mut self) -> Parse<Expr> {
+        let expr = self.expr()?;
+        while self.eat(";") {}
+        self.finish()?;
+        Ok(expr)
+    }
+
+    pub fn named_args(&mut self) -> Parse<Vec<(Option<Name>, Expr)>> {
+        let mut args = Vec::new();
+        while !self.closes() {
+            self.expect(",", "expected a comma here")?;
+            if self.closes() {
+                break;
+            }
+            let named = matches!(self.kind(0), Some(Kind::Ident | Kind::RawIdent))
+                && self.is_at(1, "=")
+                && !self.is_at(1, "==");
+            let name = named.then(|| {
+                self.at += 2;
+                self.tokens[self.at - 2].name()
+            });
+            args.push((name, self.expr()?));
+        }
+        self.finish()?;
+        Ok(args)
+    }
+
+    pub fn typed(&mut self, separator: &str) -> Parse<(Expr, Option<Type>)> {
+        let expr = self.expr()?;
+        let ty = if self.eat(separator) && !self.closes() {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        self.eat(",");
+        self.finish()?;
+        Ok((expr, ty))
+    }
+
+    pub fn pattern_type(&mut self) -> Parse<(Type, Option<Pat>)> {
+        let ty = self.ty()?;
+        if !self.eat_word(word::IS) {
+            return self.fail("expected is after this type");
+        }
+        let pat = if self.is("!") && self.word(1) == word::NULL {
+            self.at += 2;
+            None
+        } else {
+            Some(self.pat()?)
+        };
+        self.finish()?;
+        Ok((ty, pat))
+    }
+
+    pub fn offset_of(&mut self) -> Parse<(Type, Range)> {
+        let ty = self.ty()?;
+        self.expect(",", "expected a field after this type")?;
+        let start = self.at as u32;
+        let end = self.tokens.len() as u32;
+        Ok((ty, Range { start, end }))
+    }
+
+    pub fn asm(&mut self) -> Parse<Vec<(Vec<Attr>, AsmPart)>> {
+        let mut parts = Vec::new();
+        let mut in_template = true;
+        while !self.closes() {
+            let attrs = self.attrs(false)?;
+            let start = self.at as u32;
+            let name = if matches!(self.kind(0), Some(Kind::Ident | Kind::RawIdent))
+                && self.is_at(1, "=")
+                && !self.is_at(1, "==")
+            {
+                self.at += 2;
+                Some(self.tokens[self.at - 2].name())
+            } else {
+                None
+            };
+            let word = self.word(0);
+            let opened = self.kind(1) == Some(Kind::Open(b'('));
+            let part = match word {
+                word::IN | word::OUT | word::LATEOUT | word::INOUT | word::INLATEOUT if opened => {
+                    self.at += 2;
+                    let token = self.tokens[self.at];
+                    let class = token.name();
+                    let named = token.kind == Kind::Str;
+                    self.at += 1;
+                    self.close()?;
+                    let mut value = || {
+                        if self.eat_word(word::UNDERSCORE) {
+                            Ok(None)
+                        } else {
+                            self.expr().map(Some)
+                        }
+                    };
+                    let first = value()?;
+                    let second = if self.eat("=>") {
+                        Some(if self.eat_word(word::UNDERSCORE) {
+                            None
+                        } else {
+                            Some(self.expr()?)
+                        })
+                    } else {
+                        None
+                    };
+                    AsmPart::Operand(
+                        name,
+                        AsmOperand::Register {
+                            direction: word,
+                            class,
+                            named,
+                            first,
+                            second,
+                        },
+                    )
+                }
+                word::CONST => {
+                    self.at += 1;
+                    AsmPart::Operand(name, AsmOperand::Const(self.expr()?))
+                }
+                word::SYM => {
+                    self.at += 1;
+                    AsmPart::Operand(name, AsmOperand::Sym(self.expr()?))
+                }
+                word::LABEL if !self.is_at(1, "!") => {
+                    self.at += 1;
+                    AsmPart::Operand(name, AsmOperand::Label(self.block()?))
+                }
+                word::OPTIONS if opened => {
+                    self.at += 2;
+                    let (options, _) = self.list(|parser| {
+                        parser.at += 1;
+                        Ok(parser.last_name().text)
+                    })?;
+                    AsmPart::Options(options)
+                }
+                word::CLOBBER_ABI if opened => {
+                    self.at += 2;
+                    let (names, _) = self.list(|parser| {
+                        let start = parser.at as u32;
+                        parser.expr()?;
+                        let end = parser.at as u32;
+                        Ok(Range { start, end })
+                    })?;
+                    AsmPart::Clobbers(names)
+                }
+                _ if in_template && name.is_none() => {
+                    self.expr()?;
+                    let end = self.at as u32;
+                    AsmPart::Template(Range { start, end })
+                }
+                _ => return self.fail("expected an operand of this assembly"),
+            };
+            in_template &= matches!(part, AsmPart::Template(_));
+            parts.push((attrs, part));
+            if !self.eat(",") && !self.closes() {
+                return self.fail("expected a comma in this assembly");
+            }
+        }
+        self.finish()?;
+        Ok(parts)
+    }
+
     pub fn begins_fragment(&self, fragment: Symbol, edition: u16) -> bool {
         let Some(token) = self.tokens.get(self.at) else {
             return false;
@@ -2643,6 +2816,8 @@ impl<'a> Parser<'a> {
         while !self.eat_word(word::SELF) {
             self.at += 1;
         }
+        let name = self.last_name();
+        let at = self.at as u32 - 1;
         let ty = if self.eat(":") {
             Some(self.ty()?)
         } else {
@@ -2650,6 +2825,8 @@ impl<'a> Parser<'a> {
         };
         Ok(Some(Receiver {
             attrs: std::mem::take(attrs),
+            name,
+            at,
             reference,
             pinned,
             mutable,

@@ -7,13 +7,13 @@ pub struct Range {
     pub end: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Attr {
     pub inner: bool,
     pub tokens: Range,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Path {
     pub global: bool,
     pub qself: Option<Box<QSelf>>,
@@ -21,26 +21,27 @@ pub struct Path {
     pub at: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct QSelf {
     pub ty: Type,
     pub trait_segments: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Segment {
     pub name: Name,
+    pub at: u32,
     pub args: Option<Box<Args>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Args {
     Angle(Vec<Arg>),
     Paren(Vec<Type>, Option<Type>),
     ReturnTypeNotation,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Arg {
     Lifetime(Name),
     Type(Type),
@@ -49,26 +50,26 @@ pub enum Arg {
     Bound(Segment, Vec<Bound>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Term {
     Type(Type),
     Const(Expr),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MacroCall {
     pub path: Path,
     pub delimiter: u8,
     pub body: Range,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Type {
     pub kind: Box<TypeKind>,
     pub at: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum TypeKind {
     Path(Path),
     Ref(Option<Name>, bool, Type),
@@ -87,7 +88,7 @@ pub enum TypeKind {
     Macro(MacroCall),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FnPtr {
     pub lifetimes: Vec<GenericParam>,
     pub is_unsafe: bool,
@@ -97,14 +98,14 @@ pub struct FnPtr {
     pub output: Option<Type>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Bound {
     Lifetime(Name),
     Trait(Box<TraitBound>),
     Use(Vec<Name>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TraitBound {
     pub lifetimes: Vec<GenericParam>,
     pub constness: Constness,
@@ -127,7 +128,7 @@ pub enum Polarity {
     Negative,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GenericParam {
     pub attrs: Vec<Attr>,
     pub name: Name,
@@ -135,33 +136,33 @@ pub struct GenericParam {
     pub span: Range,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum GenericKind {
     Lifetime(Vec<Bound>),
     Type(Vec<Bound>, Option<Type>),
     Const(Type, Option<Expr>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Generics {
     pub params: Vec<GenericParam>,
     pub clauses: Vec<Clause>,
     pub clause_span: Range,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Clause {
     Lifetime(Name, Vec<Bound>),
     Type(Vec<GenericParam>, Type, Vec<Bound>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Pat {
     pub kind: Box<PatKind>,
     pub at: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum PatKind {
     Wild,
     Rest,
@@ -182,19 +183,20 @@ pub enum PatKind {
     Slice(Vec<Pat>),
     Ref(bool, Pat),
     Box(Pat),
+    Deref(Pat),
     Or(Vec<Pat>),
     Guard(Pat, Expr),
     Macro(MacroCall),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FieldPat {
     pub attrs: Vec<Attr>,
     pub name: Name,
     pub pat: Pat,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: Box<ExprKind>,
     pub at: u32,
@@ -239,7 +241,7 @@ pub enum BlockKind {
     Try,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ExprKind {
     Lit(Kind, Symbol),
     Path(Path),
@@ -284,21 +286,21 @@ pub enum ExprKind {
     Attributed(Vec<Attr>, Expr),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Rest {
     None,
     Defaults,
     Base(Expr),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FieldExpr {
     pub attrs: Vec<Attr>,
     pub name: Name,
     pub value: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Arm {
     pub attrs: Vec<Attr>,
     pub pat: Pat,
@@ -306,7 +308,7 @@ pub struct Arm {
     pub body: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Closure {
     pub lifetimes: Vec<GenericParam>,
     pub is_const: bool,
@@ -320,14 +322,14 @@ pub struct Closure {
     pub body: Expr,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub attrs: Vec<Attr>,
     pub stmts: Vec<Stmt>,
     pub at: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Let(Box<Let>),
     Item(Box<Item>),
@@ -335,7 +337,7 @@ pub enum Stmt {
     Semi(Expr),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Let {
     pub is_super: bool,
     pub attrs: Vec<Attr>,
@@ -345,14 +347,14 @@ pub struct Let {
     pub otherwise: Option<Block>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Vis {
     Private,
     Public,
     In(Path),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Item {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
@@ -362,7 +364,7 @@ pub struct Item {
     pub at: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ItemKind {
     ExternCrate(Name),
     Use(UseTree),
@@ -395,21 +397,21 @@ pub enum ItemKind {
     Macro(MacroCall),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UseTree {
     pub global: bool,
     pub prefix: Vec<Name>,
     pub kind: UseKind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum UseKind {
     Single(Option<Name>),
     Glob,
     Group(Vec<UseTree>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fn {
     pub is_const: bool,
     pub is_async: bool,
@@ -426,23 +428,25 @@ pub struct Fn {
     pub body: Option<Block>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Receiver {
     pub attrs: Vec<Attr>,
+    pub name: Name,
+    pub at: u32,
     pub reference: Option<Option<Name>>,
     pub pinned: bool,
     pub mutable: bool,
     pub ty: Option<Type>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Param {
     pub attrs: Vec<Attr>,
     pub pat: Option<Pat>,
     pub ty: Type,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Variant {
     pub attrs: Vec<Attr>,
     pub name: Name,
@@ -450,14 +454,14 @@ pub struct Variant {
     pub value: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Fields {
     Unit,
     Tuple(Vec<Field>),
     Named(Vec<Field>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Field {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
@@ -467,7 +471,7 @@ pub struct Field {
     pub span: Range,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Trait {
     pub is_unsafe: bool,
     pub is_auto: bool,
@@ -477,7 +481,7 @@ pub struct Trait {
     pub items: Vec<Item>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Impl {
     pub is_unsafe: bool,
     pub is_const: bool,
@@ -486,4 +490,26 @@ pub struct Impl {
     pub of_trait: Option<Path>,
     pub ty: Type,
     pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AsmPart {
+    Template(Range),
+    Operand(Option<Name>, AsmOperand),
+    Options(Vec<Symbol>),
+    Clobbers(Vec<Range>),
+}
+
+#[derive(Clone, Debug)]
+pub enum AsmOperand {
+    Register {
+        direction: Symbol,
+        class: Name,
+        named: bool,
+        first: Option<Expr>,
+        second: Option<Option<Expr>>,
+    },
+    Const(Expr),
+    Sym(Expr),
+    Label(Block),
 }

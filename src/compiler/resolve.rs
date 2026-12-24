@@ -54,7 +54,7 @@ pub struct Module {
     pub name: Symbol,
     pub item: Option<ItemId>,
     pub is_block: bool,
-    pub names: HashMap<(Space, Symbol), Entry>,
+    pub names: HashMap<(Space, Name), Entry>,
     importers: Vec<(ModuleId, Reach)>,
 }
 
@@ -127,7 +127,7 @@ struct Import {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ImportKind {
-    Single(Symbol),
+    Single(Name),
     Glob,
     Prelude,
 }
@@ -156,6 +156,7 @@ struct Derive {
 
 pub struct Expansion {
     pub id: MacroId,
+    pub at: u32,
     pub krate: CrateId,
     pub call_mark: u32,
     local_inner: bool,
@@ -171,6 +172,19 @@ struct File {
 pub struct Problem {
     pub at: u32,
     pub message: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub module: ModuleId,
+    pub scope: ScopeId,
+    pub at: u32,
+}
+
+pub struct Assembly {
+    pub module: ModuleId,
+    pub scope: ScopeId,
+    pub tokens: Rc<[Token]>,
 }
 
 pub enum Miss {
@@ -195,50 +209,88 @@ pub struct Session {
     calls: Vec<Call>,
     derives: Vec<Derive>,
     pub lang: HashMap<Symbol, Res>,
+    pub assemblies: Vec<Assembly>,
     pub problems: Vec<Problem>,
     fallback: bool,
 }
 
-pub fn unquote(literal: &str) -> Option<String> {
+pub fn unescape(literal: &str) -> Option<Vec<u8>> {
     let literal = literal.trim_start_matches(['b', 'c']);
     if let Some(raw) = literal.strip_prefix('r') {
         let raw = raw.trim_matches('#');
         return Some(raw.strip_prefix('"')?.strip_suffix('"')?.into());
     }
-    let mut text = String::new();
+    let quote = literal.chars().next()?;
+    let mut text = Vec::new();
     let mut chars = literal
-        .strip_prefix('"')?
-        .strip_suffix('"')?
+        .strip_prefix(quote)?
+        .strip_suffix(quote)?
         .chars()
         .peekable();
     while let Some(next) = chars.next() {
-        if next != '\\' {
-            text.push(next);
-            continue;
-        }
-        match chars.next()? {
-            'n' => text.push('\n'),
-            'r' => text.push('\r'),
-            't' => text.push('\t'),
-            '0' => text.push('\0'),
-            'x' => {
-                let digits: String = [chars.next()?, chars.next()?].iter().collect();
-                text.push(u8::from_str_radix(&digits, 16).ok()? as char);
-            }
-            'u' => {
-                let digits: String = chars
-                    .by_ref()
-                    .skip(1)
-                    .take_while(|&next| next != '}')
-                    .filter(|&next| next != '_')
-                    .collect();
-                text.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
-            }
-            '\n' | '\r' => while chars.next_if(|next| next.is_ascii_whitespace()).is_some() {},
-            other => text.push(other),
-        }
+        let next = match next {
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '0' => '\0',
+                'x' => {
+                    let digits: String = [chars.next()?, chars.next()?].iter().collect();
+                    text.push(u8::from_str_radix(&digits, 16).ok()?);
+                    continue;
+                }
+                'u' => {
+                    let digits: String = chars
+                        .by_ref()
+                        .skip(1)
+                        .take_while(|&next| next != '}')
+                        .filter(|&next| next != '_')
+                        .collect();
+                    char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?
+                }
+                '\n' => {
+                    while chars.next_if(|next| next.is_ascii_whitespace()).is_some() {}
+                    continue;
+                }
+                other => other,
+            },
+            other => other,
+        };
+        text.extend_from_slice(next.encode_utf8(&mut [0; 4]).as_bytes());
     }
     Some(text)
+}
+
+pub enum Number {
+    Int(u128),
+    Float(String),
+}
+
+pub fn number(literal: &str) -> Option<(Number, String)> {
+    let digits = literal.replace('_', "");
+    let (radix, digits) = match digits.get(..2) {
+        Some("0x") => (16, &digits[2..]),
+        Some("0o") => (8, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ => (10, &*digits),
+    };
+    let suffixes: &[char] = if radix == 16 {
+        &['i', 'u']
+    } else {
+        &['i', 'u', 'f']
+    };
+    let (digits, suffix) = digits.split_at(digits.find(suffixes).unwrap_or(digits.len()));
+    let is_float = radix == 10 && digits.contains(['.', 'e', 'E']) || suffix.starts_with('f');
+    let value = if is_float {
+        Number::Float(digits.into())
+    } else {
+        Number::Int(u128::from_str_radix(digits, radix).ok()?)
+    };
+    Some((value, suffix.into()))
+}
+
+pub fn unquote(literal: &str) -> Option<String> {
+    String::from_utf8(unescape(literal)?).ok()
 }
 
 impl Session {
@@ -249,13 +301,135 @@ impl Session {
         }
     }
 
-    pub fn location(&self, at: u32) -> String {
+    pub fn position(&self, at: u32) -> Option<(&FilePath, usize, usize)> {
         let index = self.files.partition_point(|file| file.base <= at);
-        let Some(file) = index.checked_sub(1).map(|index| &self.files[index]) else {
-            return "unknown".into();
-        };
-        let line = file.text[..(at - file.base) as usize].matches('\n').count() + 1;
-        format!("{}:{line}", file.path.display())
+        let file = &self.files[index.checked_sub(1)?];
+        let before = &file.text[..(at - file.base) as usize];
+        let line = before.rfind('\n').map_or(0, |end| end + 1);
+        Some((
+            &file.path,
+            before.matches('\n').count() + 1,
+            before[line..].chars().count() + 1,
+        ))
+    }
+
+    pub fn location(&self, at: u32) -> String {
+        match self.position(at) {
+            Some((path, line, _)) => format!("{}:{line}", path.display()),
+            None => "unknown".into(),
+        }
+    }
+
+    pub fn source_after(&self, at: u32) -> &str {
+        let index = self.files.partition_point(|file| file.base <= at);
+        match index.checked_sub(1).map(|index| &self.files[index]) {
+            Some(file) => &file.text[(at - file.base) as usize..],
+            None => "",
+        }
+    }
+
+    pub fn cause(&self, mut at: u32, mut mark: u32) -> u32 {
+        while mark != 0 {
+            let (_, expansion) = self.marks.parents[mark as usize - 1];
+            let expansion = &self.expansions[expansion as usize];
+            at = expansion.at;
+            mark = expansion.call_mark;
+        }
+        at
+    }
+
+    fn home(&self, mut mark: u32) -> Option<(ModuleId, u32, u32)> {
+        while mark != 0 {
+            let (parent, id) = self.marks.parents[mark as usize - 1];
+            let expansion = &self.expansions[id as usize];
+            let data = &self.macros[expansion.id as usize];
+            if data.opaque && data.builtin.is_none() {
+                return Some((data.module, parent, id + 1));
+            }
+            mark = if parent != 0 {
+                parent
+            } else {
+                expansion.call_mark
+            };
+        }
+        None
+    }
+
+    pub fn key(&self, name: Name) -> Name {
+        Name {
+            text: name.text,
+            mark: self.home(name.mark).map_or(0, |(_, _, key)| key),
+        }
+    }
+
+    pub fn panic_edition(&self, mut mark: u32, krate: CrateId) -> u16 {
+        while mark != 0 {
+            let (_, expansion) = self.marks.parents[mark as usize - 1];
+            let expansion = &self.expansions[expansion as usize];
+            if !self.macros[expansion.id as usize].edition_panic {
+                return self.crates[expansion.krate as usize].edition;
+            }
+            mark = expansion.call_mark;
+        }
+        self.crates[krate as usize].edition
+    }
+
+    pub fn builtin_name(&self, id: MacroId) -> Option<Symbol> {
+        self.macros[id as usize].builtin
+    }
+
+    pub fn macro_name(&self, id: MacroId) -> &str {
+        self.interner.text(self.macros[id as usize].name)
+    }
+
+    pub fn defined_between(&self, mut scope: ScopeId, start: ScopeId) -> Vec<MacroId> {
+        let mut found = Vec::new();
+        while scope != start {
+            match self.scopes[scope as usize] {
+                Scope::Macro(parent, _, id) => {
+                    found.push(id);
+                    scope = parent;
+                }
+                Scope::Pending(slot) => match self.slots[slot] {
+                    Some(end) => scope = end,
+                    None => break,
+                },
+                Scope::Root => break,
+            }
+        }
+        found.reverse();
+        found
+    }
+
+    pub fn defer(&mut self) -> (usize, ScopeId) {
+        self.slots.push(None);
+        self.scopes.push(Scope::Pending(self.slots.len() - 1));
+        (self.slots.len() - 1, self.scopes.len() as ScopeId - 1)
+    }
+
+    pub fn end_deferred(&mut self, slot: usize, end: ScopeId) {
+        self.slots[slot] = Some(end);
+    }
+
+    pub fn place(&self, at: u32) -> Place {
+        let dir = self
+            .position(at)
+            .and_then(|(path, ..)| path.parent())
+            .unwrap_or(FilePath::new(""))
+            .to_path_buf();
+        Place {
+            file_dir: dir.clone(),
+            own_dir: dir,
+            inline: true,
+        }
+    }
+
+    pub fn environment(&self, krate: CrateId, key: &str) -> Option<&String> {
+        self.crates[krate as usize].env.get(key)
+    }
+
+    pub fn recursion_limit(&self, krate: CrateId) -> u32 {
+        self.crates[krate as usize].recursion_limit
     }
 
     pub fn problem(&mut self, at: u32, message: impl Into<String>) {
@@ -265,8 +439,9 @@ impl Session {
         });
     }
 
-    fn open_file(&mut self, path: &FilePath, at: u32) -> Option<BufferId> {
+    pub fn open_file(&mut self, path: &FilePath, at: u32) -> Option<BufferId> {
         let text = match std::fs::read_to_string(path) {
+            Ok(text) if text.contains("\r\n") => text.replace("\r\n", "\n"),
             Ok(text) => text,
             Err(error) => {
                 self.problem(at, format!("can't read {}: {error}", path.display()));
@@ -401,7 +576,7 @@ impl Session {
                 module = module.and_then(|module| {
                     match self.modules[module as usize]
                         .names
-                        .get(&(Space::Types, part))
+                        .get(&(Space::Types, Name::plain(part)))
                     {
                         Some(Entry {
                             res: Res::Module(module),
@@ -431,7 +606,7 @@ impl Session {
             .iter()
             .filter_map(|(&(space, name), entry)| match entry.res {
                 Res::Macro(id) if space == Space::Macros && entry.reach == Reach::Public => {
-                    Some((name, id))
+                    Some((name.text, id))
                 }
                 _ => None,
             })
@@ -627,13 +802,13 @@ impl Session {
         Some(found)
     }
 
-    fn reach(&mut self, module: ModuleId, vis: &Vis) -> Reach {
+    pub fn reach(&mut self, module: ModuleId, vis: &Vis) -> Reach {
         match vis {
             Vis::Public => Reach::Public,
             Vis::Private => Reach::Within(module),
             Vis::In(path) => {
                 let names: Vec<_> = path.segments.iter().map(|segment| segment.name).collect();
-                match self.path(module, path.global, &names, Space::Types) {
+                match self.walk(module, path.global, &names, Space::Types, true) {
                     Ok(Entry {
                         res: Res::Module(module),
                         ..
@@ -669,7 +844,7 @@ impl Session {
         }
     }
 
-    fn define(&mut self, module: ModuleId, space: Space, name: Symbol, entry: Entry) -> bool {
+    fn define(&mut self, module: ModuleId, space: Space, name: Name, entry: Entry) -> bool {
         let mut entry = entry;
         if let Some(old) = self.modules[module as usize].names.get(&(space, name)) {
             match (old.glob, entry.glob) {
@@ -712,11 +887,11 @@ impl Session {
         importer: ModuleId,
         from: ModuleId,
         space: Space,
-        name: Symbol,
+        name: Name,
         entry: Entry,
         reach: Reach,
     ) -> bool {
-        if name == word::UNDERSCORE || !self.sees(importer, entry.reach) {
+        if name.text == word::UNDERSCORE || !self.sees(importer, entry.reach) {
             return false;
         }
         let entry = Entry {
@@ -727,7 +902,8 @@ impl Session {
         self.define(importer, space, name, entry)
     }
 
-    fn declare(&mut self, module: ModuleId, space: Space, name: Symbol, res: Res, reach: Reach) {
+    fn declare(&mut self, module: ModuleId, space: Space, name: Name, res: Res, reach: Reach) {
+        let name = self.key(name);
         let entry = Entry {
             res,
             reach,
@@ -789,11 +965,11 @@ impl Session {
                             UseKind::Glob if prelude => ImportKind::Prelude,
                             UseKind::Glob => ImportKind::Glob,
                             UseKind::Single(alias) => {
-                                let mut name = path.last().unwrap().text;
-                                if name == word::SELF && path.len() > 1 {
-                                    name = path[path.len() - 2].text;
+                                let mut name = *path.last().unwrap();
+                                if name.text == word::SELF && path.len() > 1 {
+                                    name = path[path.len() - 2];
                                 }
-                                ImportKind::Single(alias.map_or(name, |alias| alias.text))
+                                ImportKind::Single(self.key(alias.unwrap_or(name)))
                             }
                         };
                         self.imports.push(Import {
@@ -830,7 +1006,7 @@ impl Session {
                         self.use_macros(krate, found);
                     }
                     if name != word::UNDERSCORE {
-                        self.declare(module, Space::Types, name, Res::Module(root), reach);
+                        self.declare(module, Space::Types, item.name, Res::Module(root), reach);
                         if module == self.crates[krate as usize].root {
                             self.crates[krate as usize].externs.insert(name, found);
                         }
@@ -839,7 +1015,7 @@ impl Session {
                 }
                 ItemKind::Mod(inner) => {
                     let child = self.module(Some(module), krate, name, None);
-                    self.declare(module, Space::Types, name, Res::Module(child), reach);
+                    self.declare(module, Space::Types, item.name, Res::Module(child), reach);
                     let path = meta(word::PATH)
                         .and_then(|meta| meta.iter().find(|token| token.kind == Kind::Str));
                     let path = self.string(path);
@@ -900,7 +1076,7 @@ impl Session {
                     self.scopes.push(Scope::Macro(scope, name, new));
                     scope = self.scopes.len() as ScopeId - 1;
                     if reach == Reach::Public {
-                        self.declare(root, Space::Macros, name, Res::Macro(new), reach);
+                        self.declare(root, Space::Macros, item.name, Res::Macro(new), reach);
                     }
                     continue;
                 }
@@ -923,7 +1099,7 @@ impl Session {
                         builtin,
                         rules: None,
                     });
-                    self.declare(module, Space::Macros, name, Res::Macro(new), reach);
+                    self.declare(module, Space::Macros, item.name, Res::Macro(new), reach);
                     continue;
                 }
                 ItemKind::Macro(call) => {
@@ -967,14 +1143,14 @@ impl Session {
                 ItemKind::Trait(data) => {
                     let inner = std::mem::take(&mut data.items);
                     let child = self.module(Some(module), krate, name, Some(id));
-                    self.declare(module, Space::Types, name, Res::Module(child), reach);
+                    self.declare(module, Space::Types, item.name, Res::Module(child), reach);
                     self.push(item, metas, buffer, module, scope, None);
                     self.items[id as usize].inner = Some(child);
                     self.members(inner, buffer, module, scope, place, depth, id);
                     continue;
                 }
                 ItemKind::Fn(_) | ItemKind::Static { .. } => {
-                    self.declare(module, Space::Values, name, Res::Item(id), reach);
+                    self.declare(module, Space::Values, item.name, Res::Item(id), reach);
                     let exported = if let Some(derive) = meta(word::PROC_MACRO_DERIVE) {
                         derive.get(2).map(|token| token.symbol)
                     } else if meta(word::PROC_MACRO)
@@ -1002,19 +1178,25 @@ impl Session {
                             rules: None,
                         });
                         let root = self.crates[krate as usize].root;
-                        self.declare(root, Space::Macros, name, Res::Macro(new), Reach::Public);
+                        self.declare(
+                            root,
+                            Space::Macros,
+                            Name::plain(name),
+                            Res::Macro(new),
+                            Reach::Public,
+                        );
                     }
                 }
                 ItemKind::Const { .. } => {
                     if name != word::UNDERSCORE {
-                        self.declare(module, Space::Values, name, Res::Item(id), reach);
+                        self.declare(module, Space::Values, item.name, Res::Item(id), reach);
                     }
                 }
                 ItemKind::TypeAlias { .. } | ItemKind::Union(..) | ItemKind::TraitAlias(..) => {
-                    self.declare(module, Space::Types, name, Res::Item(id), reach);
+                    self.declare(module, Space::Types, item.name, Res::Item(id), reach);
                 }
                 ItemKind::Struct(_, fields) => {
-                    self.declare(module, Space::Types, name, Res::Item(id), reach);
+                    self.declare(module, Space::Types, item.name, Res::Item(id), reach);
                     let ctor = match fields {
                         Fields::Named(_) => None,
                         Fields::Unit => Some(reach),
@@ -1030,20 +1212,24 @@ impl Session {
                         }
                     };
                     if let Some(reach) = ctor {
-                        self.declare(module, Space::Values, name, Res::Ctor(id), reach);
+                        self.declare(module, Space::Values, item.name, Res::Ctor(id), reach);
                     }
                 }
                 ItemKind::Enum(_, variants) => {
                     let child = self.module(Some(module), krate, name, Some(id));
-                    self.declare(module, Space::Types, name, Res::Module(child), reach);
-                    for (index, variant) in variants.iter().enumerate() {
-                        let Some(metas) = self.metas(krate, &tokens, &variant.attrs) else {
-                            continue;
-                        };
+                    self.declare(module, Space::Types, item.name, Res::Module(child), reach);
+                    let mut kept = Vec::new();
+                    variants.retain(|variant| {
+                        let metas = self.metas(krate, &tokens, &variant.attrs);
+                        let holds = metas.is_some();
+                        kept.extend(metas);
+                        holds
+                    });
+                    for (index, (variant, metas)) in variants.iter().zip(kept).enumerate() {
                         let res = Res::Variant(id, index as u32);
                         self.learn_lang(&tokens, &metas, res);
                         for space in [Space::Types, Space::Values] {
-                            self.declare(child, space, variant.name.text, res, reach);
+                            self.declare(child, space, variant.name, res, reach);
                         }
                     }
                 }
@@ -1142,11 +1328,11 @@ impl Session {
             match container.kind {
                 ItemKind::Extern(..) => {
                     let reach = self.reach(module, &item.vis);
-                    self.declare(module, space, item.name.text, res, reach);
+                    self.declare(module, space, item.name, res, reach);
                 }
                 ItemKind::Trait(_) => {
                     let inside = self.items[owner as usize].inner.unwrap();
-                    self.declare(inside, space, item.name.text, res, Reach::Public)
+                    self.declare(inside, space, item.name, res, Reach::Public)
                 }
                 _ => {}
             }
@@ -1219,7 +1405,7 @@ impl Session {
             let krate = self.modules[module as usize].krate;
             let input = self.buffers[buffer as usize].clone();
             let ast = data.item.clone();
-            let expansion = self.expansion(id, 0);
+            let expansion = self.expansion(id, derive.at, 0);
             let mark = self.marks.apply(0, expansion);
             let output =
                 super::derive::derive(self, krate, kind, &ast, &input, mark, with_copy, derive.at);
@@ -1240,10 +1426,11 @@ impl Session {
         }
     }
 
-    pub fn expansion(&mut self, id: MacroId, call_mark: u32) -> u32 {
+    pub fn expansion(&mut self, id: MacroId, at: u32, call_mark: u32) -> u32 {
         let data = &self.macros[id as usize];
         self.expansions.push(Expansion {
             id,
+            at,
             krate: data.krate,
             call_mark,
             local_inner: data.local_inner,
@@ -1356,20 +1543,62 @@ impl Session {
         names: &[Name],
         space: Space,
     ) -> Result<Entry, Miss> {
+        self.walk(module, global, names, space, false)
+    }
+
+    pub fn partial(
+        &self,
+        module: ModuleId,
+        global: bool,
+        names: &[Name],
+        space: Space,
+    ) -> Result<(Res, usize), Miss> {
+        let mut best = None;
+        for used in 1..=names.len() {
+            let whole = used == names.len();
+            let space = if whole { space } else { Space::Types };
+            match self.path(module, global, &names[..used], space) {
+                Ok(entry) => match entry.res {
+                    Res::Module(inside) if !whole => {
+                        let is_type = self.modules[inside as usize].item.is_some();
+                        best = is_type.then_some((entry.res, used));
+                    }
+                    res => return Ok((res, used)),
+                },
+                Err(miss) => return best.ok_or(miss),
+            }
+        }
+        Err(Miss::Later)
+    }
+
+    fn walk(
+        &self,
+        module: ModuleId,
+        global: bool,
+        names: &[Name],
+        space: Space,
+        import: bool,
+    ) -> Result<Entry, Miss> {
         let here = |module: ModuleId| Entry {
             res: Res::Module(module),
             reach: Reach::Public,
             glob: None,
             ambiguous: false,
         };
+        let first = names[0];
+        let module = match first.text {
+            word::CRATE | word::SELF | word::SUPER => {
+                self.home(first.mark).map_or(module, |(home, ..)| home)
+            }
+            _ => module,
+        };
         let krate = &self.crates[self.modules[module as usize].krate as usize];
         let mut at = 1;
-        let first = names[0];
         let mut found = match first.text {
             _ if global => match krate.externs.get(&first.text) {
                 Some(&found) => here(self.crates[found as usize].root),
                 None if krate.edition == 2015 => {
-                    self.member(module, krate.root, first.text, Space::Types)?
+                    self.member(module, krate.root, first, Space::Types)?
                 }
                 None => return Err(Miss::Never("there is no crate with this name")),
             },
@@ -1386,20 +1615,20 @@ impl Session {
                 } else {
                     Space::Types
                 };
-                self.lexical(module, first.text, space)?
+                self.lexical(module, first, space, import)?
             }
         };
         while at < names.len() {
             let Res::Module(inside) = found.res else {
                 return Err(Miss::Never("this is not a module"));
             };
-            let name = names[at].text;
-            found = if name == word::SUPER {
+            let name = names[at];
+            found = if name.text == word::SUPER {
                 match self.modules[inside as usize].parent {
                     Some(parent) => here(parent),
                     None => return Err(Miss::Never("the crate root has no parent")),
                 }
-            } else if name == word::SELF {
+            } else if name.text == word::SELF {
                 found
             } else {
                 let space = if at + 1 == names.len() {
@@ -1414,15 +1643,24 @@ impl Session {
         Ok(found)
     }
 
-    fn member(
+    pub fn member(
         &self,
         from: ModuleId,
         inside: ModuleId,
-        name: Symbol,
+        name: Name,
         space: Space,
     ) -> Result<Entry, Miss> {
-        match self.modules[inside as usize].names.get(&(space, name)) {
-            Some(entry) if !self.sees(from, entry.reach) => Err(Miss::Never("this is private")),
+        let (home, _, mark) = self.home(name.mark).unwrap_or((from, 0, 0));
+        let inside = &self.modules[inside as usize];
+        let name = Name { mark, ..name };
+        let mut found = inside.names.get(&(space, name));
+        if found.is_none() && mark != 0 && !inside.is_block {
+            found = inside.names.get(&(space, Name::plain(name.text)));
+        }
+        match found {
+            Some(entry) if !self.sees(from, entry.reach) && !self.sees(home, entry.reach) => {
+                Err(Miss::Never("this is private"))
+            }
             Some(entry) if entry.ambiguous => {
                 Err(Miss::Never("two glob imports bring in this name"))
             }
@@ -1431,16 +1669,33 @@ impl Session {
         }
     }
 
-    pub fn lexical(&self, mut module: ModuleId, name: Symbol, space: Space) -> Result<Entry, Miss> {
-        while self.modules[module as usize].is_block {
+    pub fn lexical(
+        &self,
+        mut module: ModuleId,
+        mut name: Name,
+        space: Space,
+        import: bool,
+    ) -> Result<Entry, Miss> {
+        loop {
+            while self.modules[module as usize].is_block {
+                match self.member(module, module, name, space) {
+                    Err(Miss::Later) if self.fallback => {}
+                    other => return other,
+                }
+                module = self.modules[module as usize].parent.unwrap();
+            }
+            let Some((home, mark, _)) = self.home(name.mark) else {
+                break;
+            };
             match self.member(module, module, name, space) {
-                Err(Miss::Later) if self.fallback => {}
+                Err(Miss::Later) => {}
                 other => return other,
             }
-            module = self.modules[module as usize].parent.unwrap();
+            module = home;
+            name.mark = mark;
         }
         let krate = &self.crates[self.modules[module as usize].krate as usize];
-        let start = if krate.edition == 2015 && space != Space::Macros {
+        let start = if import && krate.edition == 2015 && space != Space::Macros {
             krate.root
         } else {
             module
@@ -1458,12 +1713,12 @@ impl Session {
             })
         };
         if space == Space::Types
-            && let Some(&other) = krate.externs.get(&name)
+            && let Some(&other) = krate.externs.get(&name.text)
         {
             return found(Res::Module(self.crates[other as usize].root));
         }
         if space == Space::Macros
-            && let Some(&id) = krate.macro_prelude.get(&name)
+            && let Some(&id) = krate.macro_prelude.get(&name.text)
         {
             return found(Res::Macro(id));
         }
@@ -1472,8 +1727,8 @@ impl Session {
         {
             return Ok(entry);
         }
-        if space == Space::Types && (word::BOOL..=word::USIZE).contains(&name) {
-            return found(Res::Primitive(name));
+        if space == Space::Types && (word::BOOL..=word::USIZE).contains(&name.text) {
+            return found(Res::Primitive(name.text));
         }
         Err(Miss::Never("nothing with this name is in scope"))
     }
@@ -1567,7 +1822,7 @@ impl Session {
                 let krate = self.modules[module as usize].krate;
                 Ok(self.crates[krate as usize].root)
             } else {
-                match self.path(module, global, &path, Space::Types) {
+                match self.walk(module, global, &path, Space::Types, true) {
                     Ok(Entry {
                         res: Res::Module(from),
                         ..
@@ -1614,7 +1869,7 @@ impl Session {
                 Ok(Some(id)) => Ok((Res::Macro(id), self.macros[id as usize].reach)),
                 Err(_) if !self.fallback => continue,
                 _ => self
-                    .path(module, global, &path, space)
+                    .walk(module, global, &path, space, true)
                     .map(|entry| (entry.res, entry.reach)),
             };
             match target {
@@ -1626,7 +1881,7 @@ impl Session {
                         ambiguous: false,
                     };
                     self.imports[index].found = true;
-                    if alias != word::UNDERSCORE {
+                    if alias.text != word::UNDERSCORE {
                         let old = self.modules[module as usize].names.get(&(space, alias));
                         if old.is_none_or(|old| old.glob.is_some()) {
                             changed |= self.define(module, space, alias, entry);
@@ -1702,7 +1957,7 @@ impl Session {
         call_mark: u32,
     ) -> Result<Vec<Token>, Error> {
         let rules = self.rules(id)?;
-        let expansion = self.expansion(id, call_mark);
+        let expansion = self.expansion(id, at, call_mark);
         let data = &self.macros[id as usize];
         let at = Token {
             kind: Kind::Ident,
@@ -1722,23 +1977,23 @@ impl Session {
         )
     }
 
-    fn constant_text(&mut self, input: &[Token], call: &Call) -> Result<String, Error> {
+    pub fn constant_text(&mut self, input: &[Token], site: Site) -> Result<String, Error> {
         let fail = |at: u32, message| Err(Error { at, message });
         let Some(first) = input.first() else {
-            return fail(call.at, "expected a string here");
+            return fail(site.at, "expected a string here");
         };
         if first.kind == Kind::Open(0) {
-            return self.constant_text(&input[1..group_end(input, 0) - 1], call);
+            return self.constant_text(&input[1..group_end(input, 0) - 1], site);
+        }
+        if first.kind == Kind::Punct(b'-') && input.len() > 1 {
+            return Ok(format!("-{}", self.constant_text(&input[1..], site)?));
         }
         let mut path = Vec::new();
         let mut at = 0;
         let global = first.kind == Kind::Punct(b':');
         while let Some(token) = input.get(at) {
             match token.kind {
-                Kind::Ident | Kind::RawIdent => path.push(Name {
-                    text: token.symbol,
-                    mark: token.mark,
-                }),
+                Kind::Ident | Kind::RawIdent => path.push(token.name()),
                 Kind::Punct(b':') => {}
                 _ => break,
             }
@@ -1747,9 +2002,11 @@ impl Session {
         if path.is_empty() {
             let text = self.interner.text(first.symbol);
             return match first.kind {
-                Kind::Str => unquote(text),
-                Kind::Char => unquote(&format!("\"{}\"", text.trim_matches('\''))),
-                Kind::Int | Kind::Float => Some(text.replace('_', "")),
+                Kind::Str | Kind::Char => unquote(text),
+                Kind::Int | Kind::Float => number(text).map(|(value, _)| match value {
+                    Number::Int(value) => value.to_string(),
+                    Number::Float(text) => text,
+                }),
                 _ => None,
             }
             .map_or_else(|| fail(first.start, "expected a string here"), Ok);
@@ -1762,9 +2019,9 @@ impl Session {
             return fail(first.start, "expected a string here");
         }
         self.anchor(&mut path);
-        let found = match self.textual(global, &path, call.scope) {
+        let found = match self.textual(global, &path, site.scope) {
             Ok(Some(id)) => Some(id),
-            _ => match self.path(call.module, global, &path, Space::Macros) {
+            _ => match self.path(site.module, global, &path, Space::Macros) {
                 Ok(Entry {
                     res: Res::Macro(id),
                     ..
@@ -1777,30 +2034,127 @@ impl Session {
         };
         let inner = &input[at + 2..group_end(input, at + 1) - 1];
         match self.macros[id as usize].builtin {
+            Some(word::CFG_SELECT) => {
+                let krate = self.modules[site.module as usize].krate;
+                let output = self.select(krate, inner, first.start)?;
+                self.constant_text(&output, site)
+            }
             None => {
                 let output = self.apply(id, inner, first.start, input[at - 1].mark)?;
-                self.constant_text(&output, call)
+                self.constant_text(&output, site)
             }
-            Some(word::CONCAT) => {
+            Some(builtin) => {
+                let at = first.start;
+                match self.builtin_text(builtin, inner, Site { at, ..site }, first.mark) {
+                    Some(text) => text,
+                    None => fail(at, "this macro can't be used as a string"),
+                }
+            }
+        }
+    }
+
+    pub fn builtin_text(
+        &mut self,
+        builtin: Symbol,
+        input: &[Token],
+        site: Site,
+        mark: u32,
+    ) -> Option<Result<String, Error>> {
+        let fail = |message| {
+            let at = site.at;
+            Err(Error { at, message })
+        };
+        let krate = self.modules[site.module as usize].krate;
+        let cause = self.cause(site.at, mark);
+        Some(match builtin {
+            word::CONCAT => {
                 let mut text = String::new();
                 let mut at = 0;
-                while at < inner.len() {
-                    let end = comma(inner, at);
-                    text += &self.constant_text(&inner[at..end], call)?;
+                while at < input.len() {
+                    let end = comma(input, at);
+                    match self.constant_text(&input[at..end], site) {
+                        Ok(part) => text += &part,
+                        Err(error) => return Some(Err(error)),
+                    }
                     at = end + 1;
                 }
                 Ok(text)
             }
-            Some(word::ENV) => {
-                let key = self.constant_text(&inner[..comma(inner, 0)], call)?;
-                let krate = self.modules[call.module as usize].krate;
-                match self.crates[krate as usize].env.get(&key) {
+            word::ENV => match self.constant_text(&input[..comma(input, 0)], site) {
+                Ok(key) => match self.environment(krate, &key) {
                     Some(value) => Ok(value.clone()),
-                    None => fail(first.start, "this environment variable isn't set"),
+                    None => fail("this environment variable isn't set"),
+                },
+                Err(error) => Err(error),
+            },
+            word::CFG => self
+                .holds(krate, &input[..comma(input, 0)])
+                .map(|holds| holds.to_string()),
+            word::STRINGIFY => Ok(self.stringify(input)),
+            word::LINE | word::COLUMN | word::FILE => match self.position(cause) {
+                Some((path, line, column)) => Ok(match builtin {
+                    word::LINE => line.to_string(),
+                    word::COLUMN => column.to_string(),
+                    _ => path.display().to_string(),
+                }),
+                None => fail("this isn't in a file"),
+            },
+            word::MODULE_PATH => {
+                let mut names = Vec::new();
+                let mut module = Some(self.normal(site.module));
+                while let Some(id) = module {
+                    let data = &self.modules[id as usize];
+                    names.push(self.interner.text(data.name));
+                    module = data.parent;
                 }
+                names.reverse();
+                Ok(names.join("::"))
             }
-            Some(_) => fail(first.start, "this macro can't be used as a string here yet"),
+            word::INCLUDE_STR => self.included_file(input, site, mark).and_then(|bytes| {
+                String::from_utf8(bytes).or_else(|_| fail("this file isn't valid text"))
+            }),
+            _ => return None,
+        })
+    }
+
+    pub fn beside(&mut self, input: &[Token], site: Site, mark: u32) -> Result<PathBuf, Error> {
+        let path = self.constant_text(&input[..comma(input, 0)], site)?;
+        let from = self.position(self.cause(site.at, mark));
+        let dir = from.and_then(|(from, ..)| from.parent());
+        Ok(dir.unwrap_or(FilePath::new("")).join(path))
+    }
+
+    pub fn included_file(
+        &mut self,
+        input: &[Token],
+        site: Site,
+        mark: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let path = self.beside(input, site, mark)?;
+        std::fs::read(path).or(Err(Error {
+            at: site.at,
+            message: "can't read the file this includes",
+        }))
+    }
+
+    pub fn quote(
+        &mut self,
+        id: MacroId,
+        at: u32,
+        call_mark: u32,
+        text: &str,
+    ) -> Result<Vec<Token>, Error> {
+        let expansion = self.expansion(id, at, call_mark);
+        let mark = self.marks.apply(0, expansion);
+        let mut output = tokens(text, &mut self.interner)?;
+        for token in &mut output {
+            token.start = at;
+            token.mark = mark;
+            if token.symbol == word::DERIVE_CRATE {
+                token.symbol = word::DOLLAR_CRATE;
+            }
         }
+        Ok(output)
     }
 
     fn rules(&mut self, id: MacroId) -> Result<Rc<Macro>, Error> {
@@ -1816,6 +2170,51 @@ impl Session {
         Ok(rules)
     }
 
+    pub fn select(
+        &mut self,
+        krate: CrateId,
+        input: &[Token],
+        call_at: u32,
+    ) -> Result<Vec<Token>, Error> {
+        let mut at = 0;
+        while at < input.len() {
+            let mut arrow = at;
+            while arrow < input.len()
+                && !(input[arrow].kind == Kind::Punct(b'=')
+                    && input[arrow].joint
+                    && input[arrow + 1].kind == Kind::Punct(b'>'))
+            {
+                arrow = unit_end(input, arrow);
+            }
+            if arrow + 2 >= input.len() {
+                break;
+            }
+            let body = arrow + 2;
+            let braces = input[body].kind == Kind::Open(b'{');
+            let end = if braces {
+                group_end(input, body)
+            } else {
+                let mut parser = Parser::new(&input[body..]);
+                parser.expr()?;
+                body + parser.position()
+            };
+            let chosen =
+                input[at].symbol == word::UNDERSCORE || self.holds(krate, &input[at..arrow])?;
+            if chosen && braces {
+                return Ok(input[body + 1..end - 1].to_vec());
+            }
+            if chosen {
+                return Ok(input[body..end].to_vec());
+            }
+            let comma = input.get(end).map(|token| token.kind) == Some(Kind::Punct(b','));
+            at = end + comma as usize;
+        }
+        Err(Error {
+            at: call_at,
+            message: "no condition in this cfg_select holds",
+        })
+    }
+
     fn builtin(
         &mut self,
         builtin: Symbol,
@@ -1823,51 +2222,20 @@ impl Session {
         input: &[Token],
         call: &mut Call,
     ) -> Result<Vec<Token>, Error> {
+        let site = Site {
+            module: call.module,
+            scope: call.scope,
+            at: call.at,
+        };
         match builtin {
-            word::CFG_SELECT => {
-                let mut at = 0;
-                while at < input.len() {
-                    let mut arrow = at;
-                    while arrow < input.len()
-                        && !(input[arrow].kind == Kind::Punct(b'=')
-                            && input[arrow].joint
-                            && input[arrow + 1].kind == Kind::Punct(b'>'))
-                    {
-                        arrow = unit_end(input, arrow);
-                    }
-                    if arrow + 2 >= input.len() {
-                        break;
-                    }
-                    let body = arrow + 2;
-                    let braces = input[body].kind == Kind::Open(b'{');
-                    let end = if braces {
-                        group_end(input, body)
-                    } else {
-                        comma(input, body)
-                    };
-                    let chosen = input[at].symbol == word::UNDERSCORE
-                        || self.holds(krate, &input[at..arrow])?;
-                    if chosen && braces {
-                        return Ok(input[body + 1..end - 1].to_vec());
-                    }
-                    if chosen {
-                        return Ok(input[body..end].to_vec());
-                    }
-                    let comma = input.get(end).map(|token| token.kind) == Some(Kind::Punct(b','));
-                    at = end + comma as usize;
-                }
-                Err(Error {
-                    at: call.at,
-                    message: "no condition in this cfg_select holds",
-                })
-            }
+            word::CFG_SELECT => self.select(krate, input, call.at),
             word::COMPILE_ERROR => {
-                let text = self.constant_text(input, call)?;
+                let text = self.constant_text(input, site)?;
                 self.problem(call.at, text);
                 Ok(Vec::new())
             }
             word::INCLUDE => {
-                let path = self.constant_text(input, call)?;
+                let path = self.constant_text(input, site)?;
                 let path = call.place.file_dir.join(path);
                 let Some(buffer) = self.open_file(&path, call.at) else {
                     return Ok(Vec::new());
@@ -1880,7 +2248,14 @@ impl Session {
                 };
                 Ok(self.buffers[buffer as usize].to_vec())
             }
-            word::GLOBAL_ASM => Ok(Vec::new()),
+            word::GLOBAL_ASM => {
+                self.assemblies.push(Assembly {
+                    module: call.module,
+                    scope: call.scope,
+                    tokens: input.into(),
+                });
+                Ok(Vec::new())
+            }
             _ => Err(Error {
                 at: call.at,
                 message: "this built in macro can't be used as an item",
@@ -2164,6 +2539,37 @@ mod tests {
                 session.expansions.len()
             );
             println!("{total} items from rustc, {wrong} differences");
+            let start = Instant::now();
+            let (mut index, mut bodies, mut exprs) = (0, 0, 0);
+            while index < session.items.len() {
+                session.signature(index as ItemId);
+                if let Some(body) = session.body(index as ItemId) {
+                    bodies += 1;
+                    exprs += body.tree.exprs.len();
+                }
+                index += 1;
+            }
+            for index in 0..session.assemblies.len() {
+                session.assembly(index);
+            }
+            let mut kinds: HashMap<String, (usize, u32)> = HashMap::new();
+            for problem in &session.problems {
+                kinds
+                    .entry(problem.message.clone())
+                    .or_insert((0, problem.at))
+                    .0 += 1;
+            }
+            println!(
+                "{bodies} bodies, {exprs} expressions, {} assembly blocks in {:?}, {} problems",
+                session.assemblies.len(),
+                start.elapsed(),
+                session.problems.len()
+            );
+            let mut kinds: Vec<_> = kinds.into_iter().collect();
+            kinds.sort_by_key(|kind| std::cmp::Reverse(kind.1.0));
+            for (message, (count, at)) in kinds.iter().take(60) {
+                println!("  {count} {}: {message}", session.location(*at));
+            }
         });
     }
 }
