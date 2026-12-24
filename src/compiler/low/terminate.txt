@@ -1,0 +1,49 @@
+use std::process::Command;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetErrorMode(mode: u32) -> u32;
+}
+
+unsafe extern "C-unwind" {
+    fn rushc_case(which: u64);
+}
+
+#[unsafe(no_mangle)]
+extern "C-unwind" fn rushc_throw(value: u64) {
+    std::panic::resume_unwind(Box::new(value));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rushc_mark(value: u64) {
+    print!("{value} ");
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rushc_stop(value: u64) {
+    println!("stop");
+    std::process::exit(value as i32);
+}
+
+fn main() {
+    if let Ok(which) = std::env::var("RUSHC_CASE") {
+        #[cfg(windows)]
+        unsafe {
+            const SEM_NOGPFAULTERRORBOX: u32 = 2;
+            SetErrorMode(SEM_NOGPFAULTERRORBOX);
+        }
+        let which = which.parse().unwrap();
+        let caught = std::panic::catch_unwind(|| unsafe { rushc_case(which) });
+        println!("{}", if caught.is_ok() { "returned" } else { "passed" });
+        return;
+    }
+    let mut out = String::new();
+    for which in 0..5 {
+        let this = std::env::current_exe().unwrap();
+        let done = Command::new(this).env("RUSHC_CASE", which.to_string()).output().unwrap();
+        let text = String::from_utf8_lossy(&done.stdout);
+        let code = done.status.code().unwrap_or(-1);
+        out += &format!("{which}: {} {code}\n", text.trim());
+    }
+    std::fs::write(std::env::args().nth(1).unwrap(), out).unwrap();
+}

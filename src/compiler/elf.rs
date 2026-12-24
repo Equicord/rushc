@@ -171,10 +171,18 @@ pub fn write(object: &Object) -> Result<Vec<u8>, String> {
         }
     };
     for (symbol, index) in object.symbols.iter().zip(&indexes) {
+        let group = symbol
+            .place
+            .and_then(|(section, _)| object.sections[section as usize].group);
+        let global = if matches!(group, Some(Group::Any(_))) {
+            2
+        } else {
+            1
+        };
         let (binding, visibility) = match symbol.linkage {
             Linkage::Local => (0, 0),
-            Linkage::Hidden => (1, 2),
-            Linkage::Global => (1, 0),
+            Linkage::Hidden => (global, 2),
+            Linkage::Global => (global, 0),
             Linkage::Weak => (2, 0),
         };
         let kind = match symbol.kind {
@@ -422,6 +430,7 @@ fn kind_x64(data: &[u8], reloc: &Reloc) -> Option<u64> {
         },
         RelocKind::ThreadOffset32 => 23,
         RelocKind::ThreadGot32 => 22,
+        RelocKind::ThreadGeneral32 => 19,
         _ => return None,
     })
 }
@@ -509,6 +518,7 @@ mod tests {
             (Call32, 4),
             (ThreadOffset32, 23),
             (ThreadGot32, 22),
+            (ThreadGeneral32, 19),
         ] {
             assert_eq!(encode(&[], kind, -4), Some((number, -4)));
         }

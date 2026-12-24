@@ -1,3 +1,12 @@
+mod check;
+#[cfg(test)]
+pub mod harness;
+#[cfg(test)]
+mod interpret;
+mod print;
+#[cfg(test)]
+pub mod random;
+
 use super::object::{Arch, Os, SymbolId};
 use std::ops::Range;
 
@@ -13,6 +22,7 @@ pub struct Target {
     pub arch: Arch,
     pub os: Os,
     pub features: Features,
+    pub shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -658,6 +668,7 @@ pub enum Helper {
     ResumeUnwind,
     TlsIndex,
     TlsAddress,
+    Catch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +708,33 @@ pub struct Compiled {
     pub positions: Vec<(u32, u32)>,
 }
 
+impl Helper {
+    pub const ALL: [Helper; 22] = [
+        Helper::CopyMemory,
+        Helper::FillMemory,
+        Helper::ProbeStack,
+        Helper::Floor,
+        Helper::FloorSingle,
+        Helper::Ceil,
+        Helper::CeilSingle,
+        Helper::Truncate,
+        Helper::TruncateSingle,
+        Helper::RoundEven,
+        Helper::RoundEvenSingle,
+        Helper::MulAdd,
+        Helper::MulAddSingle,
+        Helper::HalfToSingle,
+        Helper::SingleToHalf,
+        Helper::DoubleToHalf,
+        Helper::Personality,
+        Helper::ThrowInfo,
+        Helper::ResumeUnwind,
+        Helper::TlsIndex,
+        Helper::TlsAddress,
+        Helper::Catch,
+    ];
+}
+
 impl Type {
     pub fn bytes(self) -> u32 {
         match self {
@@ -729,5 +767,324 @@ impl Lane {
 impl List {
     pub fn range(self) -> Range<usize> {
         self.start as usize..(self.start + self.len) as usize
+    }
+}
+
+impl Inst {
+    pub fn is_pure(&self) -> bool {
+        match self {
+            Inst::Load { volatile, .. } => !volatile,
+            Inst::Copy { .. }
+            | Inst::Address { .. }
+            | Inst::Import { .. }
+            | Inst::ThreadLocal { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::MulAdd { .. }
+            | Inst::Overflow { .. }
+            | Inst::AddWide { .. }
+            | Inst::SubWide { .. }
+            | Inst::MulWide { .. }
+            | Inst::Funnel { .. }
+            | Inst::Compare { .. }
+            | Inst::Convert { .. }
+            | Inst::Select { .. }
+            | Inst::Splat { .. }
+            | Inst::Extract { .. }
+            | Inst::Insert { .. }
+            | Inst::VectorUnary { .. }
+            | Inst::VectorBinary { .. }
+            | Inst::VectorMulAdd { .. }
+            | Inst::VectorSaturating { .. }
+            | Inst::VectorCompare { .. }
+            | Inst::VectorSelect { .. }
+            | Inst::VectorConvert { .. }
+            | Inst::Shuffle { .. }
+            | Inst::Bitmask { .. }
+            | Inst::Reduce { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+impl Addr {
+    pub fn regs(&self, mut visit: impl FnMut(Reg)) {
+        if let Base::Reg(reg) = self.base {
+            visit(reg);
+        }
+        if let Some((reg, _)) = self.index {
+            visit(reg);
+        }
+    }
+}
+
+impl Function {
+    pub fn uses(&self, inst: &Inst, mut visit: impl FnMut(Reg)) {
+        let visit = &mut visit;
+        let mut values = |values: &[Value]| {
+            for value in values {
+                if let Value::Reg(reg) = *value {
+                    visit(reg);
+                }
+            }
+        };
+        match *inst {
+            Inst::Position(_)
+            | Inst::Import { .. }
+            | Inst::ThreadLocal { .. }
+            | Inst::Fence { .. }
+            | Inst::Breakpoint => {}
+            Inst::Copy { value, .. } => values(&[value]),
+            Inst::Address { addr, .. }
+            | Inst::Load { addr, .. }
+            | Inst::AtomicLoad { addr, .. }
+            | Inst::FillMemory { to: addr, .. } => addr.regs(visit),
+            Inst::Store { addr, value, .. }
+            | Inst::AtomicStore { addr, value, .. }
+            | Inst::AtomicUpdate { addr, value, .. } => {
+                values(&[value]);
+                addr.regs(visit);
+            }
+            Inst::CopyMemory { to, from, .. } => {
+                to.regs(&mut *visit);
+                from.regs(visit);
+            }
+            Inst::Unary { value, .. }
+            | Inst::Convert { value, .. }
+            | Inst::Splat { value, .. }
+            | Inst::VectorUnary { value, .. }
+            | Inst::VectorConvert { value, .. }
+            | Inst::Bitmask { value, .. }
+            | Inst::Reduce { value, .. } => visit(value),
+            Inst::Binary { left, right, .. }
+            | Inst::Overflow { left, right, .. }
+            | Inst::MulWide { left, right, .. }
+            | Inst::Compare { left, right, .. } => values(&[left, right]),
+            Inst::MulAdd { a, b, c, .. } | Inst::VectorMulAdd { a, b, c, .. } => {
+                visit(a);
+                visit(b);
+                visit(c);
+            }
+            Inst::AddWide { left, right, .. } | Inst::SubWide { left, right, .. } => {
+                values(&left);
+                values(&right);
+            }
+            Inst::Funnel {
+                high, low, amount, ..
+            } => values(&[high, low, amount]),
+            Inst::Select { test, yes, no, .. } => values(&[Value::Reg(test), yes, no]),
+            Inst::Exchange {
+                addr,
+                expected,
+                new,
+                ..
+            } => {
+                values(&[expected, new]);
+                addr.regs(visit);
+            }
+            Inst::ExchangeWide {
+                addr,
+                expected,
+                new,
+                ..
+            } => {
+                expected.into_iter().chain(new).for_each(&mut *visit);
+                addr.regs(visit);
+            }
+            Inst::Call { callee, args, .. } => {
+                values(&self.values[args.range()]);
+                if let Callee::Reg(reg) = callee {
+                    visit(reg);
+                }
+            }
+            Inst::Catch {
+                body,
+                data,
+                handler,
+                ..
+            } => {
+                visit(body);
+                visit(data);
+                visit(handler);
+            }
+            Inst::Asm(id) => {
+                for operand in &self.asms[id as usize].operands {
+                    if let AsmOperand::In(_, value, _) | AsmOperand::InOut { value, .. } = operand {
+                        values(&[*value]);
+                    }
+                }
+            }
+            Inst::Extract { vector, .. } => visit(vector),
+            Inst::Insert { vector, value, .. } => {
+                visit(vector);
+                visit(value);
+            }
+            Inst::VectorBinary { left, right, .. }
+            | Inst::VectorSaturating { left, right, .. }
+            | Inst::VectorCompare { left, right, .. }
+            | Inst::Shuffle { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Inst::VectorSelect { mask, yes, no, .. } => {
+                visit(mask);
+                visit(yes);
+                visit(no);
+            }
+            Inst::Machine { args, .. } => values(&self.values[args.range()]),
+        }
+    }
+
+    pub fn defs(&self, inst: &Inst, mut visit: impl FnMut(Reg)) {
+        match *inst {
+            Inst::Position(_)
+            | Inst::Store { .. }
+            | Inst::CopyMemory { .. }
+            | Inst::FillMemory { .. }
+            | Inst::AtomicStore { .. }
+            | Inst::Fence { .. }
+            | Inst::Breakpoint => {}
+            Inst::Copy { out, .. }
+            | Inst::Address { out, .. }
+            | Inst::Import { out, .. }
+            | Inst::ThreadLocal { out, .. }
+            | Inst::Load { out, .. }
+            | Inst::Unary { out, .. }
+            | Inst::Binary { out, .. }
+            | Inst::MulAdd { out, .. }
+            | Inst::Funnel { out, .. }
+            | Inst::Compare { out, .. }
+            | Inst::Convert { out, .. }
+            | Inst::Select { out, .. }
+            | Inst::AtomicLoad { out, .. }
+            | Inst::AtomicUpdate { out, .. }
+            | Inst::Catch { out, .. }
+            | Inst::Splat { out, .. }
+            | Inst::Extract { out, .. }
+            | Inst::Insert { out, .. }
+            | Inst::VectorUnary { out, .. }
+            | Inst::VectorBinary { out, .. }
+            | Inst::VectorMulAdd { out, .. }
+            | Inst::VectorSaturating { out, .. }
+            | Inst::VectorCompare { out, .. }
+            | Inst::VectorSelect { out, .. }
+            | Inst::VectorConvert { out, .. }
+            | Inst::Shuffle { out, .. }
+            | Inst::Bitmask { out, .. }
+            | Inst::Reduce { out, .. } => visit(out),
+            Inst::Overflow { out, flag, .. } => {
+                visit(out);
+                visit(flag);
+            }
+            Inst::AddWide {
+                out,
+                carry: first,
+                overflow: second,
+                ..
+            }
+            | Inst::SubWide {
+                out,
+                borrow: first,
+                overflow: second,
+                ..
+            } => out
+                .into_iter()
+                .chain(first)
+                .chain(second)
+                .for_each(&mut visit),
+            Inst::MulWide { out, .. } => out.into_iter().for_each(&mut visit),
+            Inst::Exchange { out, done, .. } => {
+                visit(out);
+                visit(done);
+            }
+            Inst::ExchangeWide { out, done, .. } => out.into_iter().chain([done]).for_each(visit),
+            Inst::Call { results: list, .. } | Inst::Machine { out: list, .. } => {
+                for value in &self.values[list.range()] {
+                    if let Value::Reg(reg) = *value {
+                        visit(reg);
+                    }
+                }
+            }
+            Inst::Asm(id) => {
+                for operand in &self.asms[id as usize].operands {
+                    if let AsmOperand::Out { out: Some(out), .. }
+                    | AsmOperand::InOut { out: Some(out), .. } = operand
+                    {
+                        visit(*out);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn end_uses(&self, end: &Terminator, mut visit: impl FnMut(Reg)) {
+        let mut value = |value: Value| {
+            if let Value::Reg(reg) = value {
+                visit(reg);
+            }
+        };
+        match *end {
+            Terminator::Test { value: reg, .. } | Terminator::Switch { value: reg, .. } => {
+                value(Value::Reg(reg));
+            }
+            Terminator::Branch { left, right, .. } => {
+                value(left);
+                value(right);
+            }
+            Terminator::Return(list) => self.values[list.range()].iter().for_each(|it| value(*it)),
+            Terminator::Jump(_)
+            | Terminator::Resume
+            | Terminator::Unreachable
+            | Terminator::Trap => {}
+        }
+    }
+
+    pub fn successors(&self, id: BlockId, mut visit: impl FnMut(BlockId)) {
+        let block = &self.blocks[id as usize];
+        if let Some(Inst::Asm(id)) = self.insts[block.range()].last() {
+            let asm = &self.asms[*id as usize];
+            for operand in &asm.operands {
+                if let AsmOperand::Label(label) = operand {
+                    visit(*label);
+                }
+            }
+            if let Some(next) = asm.next {
+                return visit(next);
+            }
+        }
+        match block.terminator {
+            Terminator::Jump(to) => visit(to),
+            Terminator::Test { yes, no, .. } | Terminator::Branch { yes, no, .. } => {
+                visit(yes);
+                visit(no);
+            }
+            Terminator::Switch {
+                cases, otherwise, ..
+            } => {
+                self.cases[cases.range()].iter().for_each(|it| visit(it.1));
+                visit(otherwise);
+            }
+            Terminator::Resume => {
+                let pad = block.pad.map(|pad| &self.pads[pad as usize]);
+                if let Some(outer) = pad.and_then(|pad| pad.outer) {
+                    visit(self.pads[outer as usize].entry);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap => {}
+        }
+    }
+
+    pub fn unwind(&self, inst: &Inst) -> Option<PadId> {
+        match *inst {
+            Inst::Call { unwind, .. } => unwind,
+            Inst::Asm(id) => self.asms[id as usize].unwind,
+            _ => None,
+        }
+    }
+}
+
+impl Block {
+    pub fn range(&self) -> Range<usize> {
+        self.insts.start as usize..self.insts.end as usize
     }
 }

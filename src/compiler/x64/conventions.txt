@@ -1,0 +1,86 @@
+#![feature(abi_vectorcall)]
+#![allow(improper_ctypes_definitions, static_mut_refs, unused_mut, unused_unsafe)]
+#![allow(unsafe_op_in_unsafe_fn, unused_variables, linker_messages)]
+use std::arch::x86_64::__m128;
+use std::io::Write;
+
+#[repr(C)] #[derive(Clone, Copy)] struct Short(u16);
+#[repr(C)] #[derive(Clone, Copy)] struct Bytes(u8, u8, u8);
+#[repr(C)] #[derive(Clone, Copy)] struct Ints(i32, i32);
+#[repr(C)] #[derive(Clone, Copy)] struct Singles(f32, f32);
+#[repr(C)] #[derive(Clone, Copy)] struct Mixed(f32, i32);
+#[repr(C)] #[derive(Clone, Copy)] struct Doubles(f64, f64);
+#[repr(C)] #[derive(Clone, Copy)] struct IntDouble(i64, f64);
+#[repr(C)] #[derive(Clone, Copy)] struct DoubleInt(f64, i32);
+#[repr(C)] #[derive(Clone, Copy)] struct Three(f32, f32, f32);
+#[repr(C)] #[derive(Clone, Copy)] struct ThreeInts(i32, i32, i32);
+#[repr(C)] #[derive(Clone, Copy)] struct Longs(i64, i64);
+#[repr(C)] #[derive(Clone, Copy)] struct Large(i64, i64, f64);
+#[repr(C)] #[derive(Clone, Copy)] struct LargeBytes(i32, i32, i32, i32, i32);
+#[repr(C, align(16))] #[derive(Clone, Copy)] struct Aligned(i64, i64, i64, i64);
+#[repr(C)] #[derive(Clone, Copy)] struct Odd(u16, u16, u16);
+
+#[repr(C, align(64))] struct Area([u8; 2048]);
+struct Table([*const (); COUNT]);
+unsafe impl Sync for Table {}
+
+#[unsafe(no_mangle)] static mut INPUT: Area = Area([0; 2048]);
+#[unsafe(no_mangle)] static mut SEEN: Area = Area([0; 2048]);
+static mut LOG: String = String::new();
+
+unsafe extern "C" {
+    static rushc_ours: [usize; COUNT];
+    static rushc_calls: [unsafe extern "C" fn(); COUNT];
+}
+
+unsafe fn take<T>(at: usize) -> T {
+    (&raw const INPUT as *const u8).add(at * 64).cast::<T>().read_volatile()
+}
+
+unsafe fn put<T>(at: usize, value: T) {
+    let to = (&raw mut SEEN as *mut u8).add(at * 64).cast::<T>();
+    to.write_volatile(value);
+}
+
+unsafe fn widen(at: usize, value: i64) {
+    INPUT.0[at * 64..][..8].copy_from_slice(&value.to_le_bytes());
+}
+
+unsafe fn clear() {
+    SEEN = Area([0; 2048]);
+}
+
+unsafe fn fill(seed: u64) {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) + 1;
+    for byte in INPUT.0.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = (state >> 32) as u8;
+    }
+    clear();
+}
+
+unsafe fn compare(index: usize, way: usize, checks: &[(usize, usize, usize)]) {
+    for &(at, ours, theirs) in checks {
+        let size = [ours, theirs][way];
+        let (got, expected) = (&SEEN.0[at..at + size], &INPUT.0[at..at + size]);
+        if got != expected {
+            let way = ["called ours", "called theirs"][way];
+            LOG += &format!("{index} {way} at {at}: {got:02x?}, not {expected:02x?}\n");
+            return;
+        }
+    }
+}
+
+fn main() {
+    let mut out = std::fs::File::create(std::env::args().nth(1).unwrap()).unwrap();
+    for check in CHECKS {
+        unsafe {
+            LOG.clear();
+            check();
+            out.write_all(LOG.as_bytes()).unwrap();
+        }
+    }
+    out.write_all(b"done").unwrap();
+}

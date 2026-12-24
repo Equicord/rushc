@@ -1,4 +1,15 @@
+pub mod atomic;
+pub mod call;
+#[cfg(test)]
+mod conventions;
+pub mod emit;
+mod encode;
+pub mod features;
+mod float;
+mod integer;
+mod memory;
 mod table;
+pub mod unwind;
 
 use super::object::{Reloc, RelocKind, SymbolId};
 use table::*;
@@ -356,6 +367,7 @@ fn relative(kind: RelocKind) -> bool {
             | RelocKind::Call32
             | RelocKind::GotLoad32
             | RelocKind::ThreadGot32
+            | RelocKind::ThreadGeneral32
     )
 }
 
@@ -1158,6 +1170,10 @@ impl Assembler {
     }
 
     pub fn finish(mut self) -> Result<Code, Error> {
+        self.take_code()
+    }
+
+    fn take_code(&mut self) -> Result<Code, Error> {
         let mut shifts = vec![0u32; self.patches.len() + 1];
         let mut first = true;
         loop {
@@ -1346,8 +1362,11 @@ impl Assembler {
         if relocs.len() != before {
             relocs.sort_by_key(|reloc| reloc.at);
         }
+        self.labels.clear();
+        self.patches.clear();
+        self.fixups.clear();
         Ok(Code {
-            bytes: self.bytes,
+            bytes: std::mem::take(&mut self.bytes),
             relocs,
             labels,
         })
