@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod assembler;
 mod ast;
 mod capture;
 mod check;
@@ -24,3 +25,4 @@ mod resolve;
 mod solve;
 mod token;
 mod ty;
+mod x64;
