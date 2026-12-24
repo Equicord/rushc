@@ -89,7 +89,7 @@ pub struct Reloc {
     pub addend: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RelocKind {
     Absolute64,
     Absolute32,

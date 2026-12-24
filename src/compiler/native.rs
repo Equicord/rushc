@@ -105,7 +105,7 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
             diagnostics(&session)?;
             let mut program = Program::new(Solver::new(&mut session), krate);
             program.checked.insert(krate);
-            codegen::generate(&mut program, target, link)
+            codegen::generate(&mut program, target, link, None)
         })
         .map_err(|e| e.to_string())?
         .join()
@@ -273,7 +273,9 @@ fn link_object(
                 cc.arg("-F").arg(path);
             }
         }
-        for link in output.libraries {
+        let mut libraries: Vec<_> = output.libraries.into_iter().collect();
+        libraries.sort_by_key(|link| !link.starts_with("static="));
+        for link in libraries {
             let (kind, name) = link.split_once('=').unwrap_or(("", &link));
             if kind.starts_with("framework") {
                 cc.arg("-framework").arg(name);

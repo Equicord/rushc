@@ -85,7 +85,15 @@ struct MacroData {
     rules: Option<Rc<Macro>>,
 }
 
+pub fn input_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    bytes.hash(&mut hash);
+    hash.finish()
+}
+
 pub struct Crate {
+    pub inputs: HashMap<PathBuf, Option<u64>>,
     pub name: Symbol,
     pub edition: u16,
     pub root: ModuleId,
@@ -451,8 +459,19 @@ impl Session {
         });
     }
 
-    pub fn open_file(&mut self, path: &FilePath, at: u32) -> Option<BufferId> {
-        let text = match std::fs::read_to_string(path) {
+    fn read_input(&mut self, krate: CrateId, path: &FilePath) -> std::io::Result<Vec<u8>> {
+        let bytes = std::fs::read(path)?;
+        self.crates[krate as usize]
+            .inputs
+            .insert(path.into(), Some(input_hash(&bytes)));
+        Ok(bytes)
+    }
+
+    pub fn open_file(&mut self, krate: CrateId, path: &FilePath, at: u32) -> Option<BufferId> {
+        let text = match self
+            .read_input(krate, path)
+            .and_then(|v| String::from_utf8(v).map_err(std::io::Error::other))
+        {
             Ok(text) if text.contains("\r\n") => text.replace("\r\n", "\n"),
             Ok(text) => text,
             Err(error) => {
@@ -524,6 +543,7 @@ impl Session {
             }
         }
         self.crates.push(Crate {
+            inputs: HashMap::new(),
             name,
             edition: options.edition,
             root: module,
@@ -539,7 +559,7 @@ impl Session {
         });
         let root = options.root.as_path();
         let edition = options.edition;
-        let Some(buffer) = self.open_file(root, 0) else {
+        let Some(buffer) = self.open_file(krate, root, 0) else {
             return krate;
         };
         let tokens = self.buffers[buffer as usize].clone();
@@ -1543,6 +1563,7 @@ impl Session {
             .interner
             .text(self.modules[module as usize].name)
             .to_string();
+        let krate = self.modules[module as usize].krate;
         let (file, owns) = match path {
             Some(path) if place.inline => (place.own_dir.join(path), true),
             Some(path) => (place.file_dir.join(path), true),
@@ -1550,16 +1571,16 @@ impl Session {
                 let flat = place.own_dir.join(format!("{name}.rs"));
                 let nested = place.own_dir.join(&name).join("mod.rs");
                 if !flat.is_file() && nested.is_file() {
+                    self.crates[krate as usize].inputs.insert(flat, None);
                     (nested, true)
                 } else {
                     (flat, false)
                 }
             }
         };
-        let Some(buffer) = self.open_file(&file, at) else {
+        let Some(buffer) = self.open_file(krate, &file, at) else {
             return scope;
         };
-        let krate = self.modules[module as usize].krate;
         let tokens = self.buffers[buffer as usize].clone();
         let (attrs, items) = match Parser::new(&tokens).file() {
             Ok(file) => file,
@@ -2234,10 +2255,11 @@ impl Session {
         mark: u32,
     ) -> Result<Vec<u8>, Error> {
         let path = self.beside(input, site, mark)?;
-        std::fs::read(path).or(Err(Error {
-            at: site.at,
-            message: "can't read the file this includes",
-        }))
+        self.read_input(self.modules[site.module as usize].krate, &path)
+            .or(Err(Error {
+                at: site.at,
+                message: "can't read the file this includes",
+            }))
     }
 
     pub fn quote(
@@ -2340,7 +2362,7 @@ impl Session {
             word::INCLUDE => {
                 let path = self.constant_text(input, site)?;
                 let path = call.place.file_dir.join(path);
-                let Some(buffer) = self.open_file(&path, call.at) else {
+                let Some(buffer) = self.open_file(krate, &path, call.at) else {
                     return Ok(Vec::new());
                 };
                 let dir = path.parent().unwrap_or(FilePath::new("")).to_path_buf();

@@ -209,6 +209,13 @@ pub extern "C" fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small
 
 #[repr(C)]
 pub struct Triple(i64, i64, i64);
+#[repr(C)]
+pub struct Pair(i64, i64);
+#[unsafe(no_mangle)]
+pub extern "C" fn combine(a: Pair, b: Pair, f: extern "C" fn(Pair) -> Pair) -> Pair {
+    let y = f(a);
+    Pair(y.0 + b.0, y.1 + b.1)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn rotate(x: Triple, n: i64, f: extern "C" fn(Triple) -> Triple) -> Triple {
     let y = f(x);
@@ -227,8 +234,12 @@ struct Large { a: i64, b: i64 }
 extern "C" fn convert(y: Large) -> Small { Small { a: y.a as i32, b: y.b as i32 } }
 #[repr(C)]
 struct Triple(i64, i64, i64);
+#[repr(C)]
+struct Pair(i64, i64);
+extern "C" fn swap(x: Pair) -> Pair { Pair(x.1, x.0) }
 extern "C" fn reverse(x: Triple) -> Triple { Triple(x.2, x.1, x.0) }
 unsafe extern "C" {
+    fn combine(a: Pair, b: Pair, f: extern "C" fn(Pair) -> Pair) -> Pair;
     fn rotate(x: Triple, n: i64, f: extern "C" fn(Triple) -> Triple) -> Triple;
     #[cfg(all(windows, target_arch="x86_64"))]
     fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large;
@@ -240,6 +251,8 @@ unsafe extern "C" {
 fn main() {
     let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
     assert_eq!((y.0, y.1, y.2), (5, 3, 16));
+    let p = unsafe { combine(Pair(2, 5), Pair(7, 11), swap) };
+    assert_eq!((p.0, p.1), (12, 13));
     for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1.75, -3.9, 1e21, -1e26, 1e38, -1e39, 1e40] {
         for signed in [false, true] {
             let expected = if signed { (x as i128) as u128 } else { x as u128 };
@@ -327,9 +340,10 @@ numbers = { path = "math", package = "math" }
     .unwrap();
     fs::write(
         dir.join("math/src/lib.rs"),
-        "pub fn sum(a: i32, b: i32) -> i32 { a + b }",
+        "pub fn sum(a: i32, b: i32) -> i32 { a + b + include_bytes!(\"delta\")[0] as i32 }",
     )
     .unwrap();
+    fs::write(dir.join("math/src/delta"), [0]).unwrap();
     fs::write(
         dir.join("src/lib.rs"),
         r#"
@@ -365,7 +379,31 @@ fn main() {
             dir.join("src/main.rs"),
             format!(
                 r#"
+use std::sync::{{Arc, atomic::{{AtomicUsize, Ordering}}}};
+struct Count(Arc<AtomicUsize>);
+impl Drop for Count {{
+    fn drop(&mut self) {{ self.0.fetch_add(1, Ordering::SeqCst); }}
+}}
+struct Callbacks {{ call: fn(i32) -> i32 }}
+trait Plugin {{
+    const CALLBACKS: Callbacks;
+}}
+impl Plugin for Count {{
+    const CALLBACKS: Callbacks = Callbacks {{ call: |x| x + 2 }};
+}}
+fn callbacks<T: Plugin>() -> &'static Callbacks {{ &T::CALLBACKS }}
 fn main() -> i32 {{
+    let table = callbacks::<Count>();
+    let count = Arc::new(AtomicUsize::new(0));
+    let copy = count.clone();
+    std::thread::spawn(move || {{
+        let mut items = Vec::new();
+        for _ in 0..32 {{ items.push(Count(copy.clone())); }}
+        drop(items.pop());
+    }}).join().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 32);
+    assert_eq!(Arc::strong_count(&count), 1);
+    assert_eq!((table.call)(40), 42);
     assert!(env!("CARGO_PKG_REPOSITORY") == "https://example.org/test");
     assert!(include!(concat!(env!("OUT_DIR"), "/value.rs")) == 42);
     let mut items = Vec::new();
@@ -392,9 +430,25 @@ fn main() -> i32 {{
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         );
-        assert!(target.join(dll).is_file());
+        assert!(target.join(&dll).is_file());
+        if n == 42 {
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(log.contains(&format!("Fresh {dll}")), "{log}");
+        }
         let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(Command::new(exe).status().unwrap().code(), Some(n));
     }
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !log.contains("Compiling"),
+        "{log}"
+    );
+    fs::write(dir.join("math/src/delta"), [1]).unwrap();
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !log.contains("Fresh"), "{log}");
+    let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(Command::new(exe).status().unwrap().code(), Some(43));
     fs::remove_dir_all(dir).unwrap();
 }

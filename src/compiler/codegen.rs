@@ -15,9 +15,10 @@ use super::solve::{FnKind, Found};
 use super::ty::{Abi, Args, Float, FnItem, Int, Map, Ty, TyKind, strip, subst};
 use super::ty::{Const, ConstKind, Value as ConstValue};
 use super::unit::Unit;
-use super::x64::emit;
 use super::{assembler, hir};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod backend;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -207,6 +208,42 @@ impl Module<'_, '_> {
         ))
     }
 
+    fn integer_pair(&mut self, ty: Ty, convention: Convention) -> bool {
+        if convention != Convention::Sysv64
+            && (convention != Convention::C
+                || self.windows && self.target.arch == object::Arch::X64)
+        {
+            return false;
+        }
+        let TyKind::Adt(item, args) = *ty.kind() else {
+            return false;
+        };
+        let Ok(layout) = self.program.layout(ty) else {
+            return false;
+        };
+        if layout.size != 16
+            || layout.align != 8
+            || !matches!(&layout.fields, super::layout::Fields::At(v) if v == &[0, 8])
+        {
+            return false;
+        }
+        let fields = self.program.solver.fields(item);
+        fields[0].iter().all(|field| {
+            let field = self.program.normal(subst(*field, &args));
+            if self.scalar(field) == Ok(Type::I64) {
+                return true;
+            }
+            let TyKind::Adt(id, args) = *field.kind() else {
+                return false;
+            };
+            matches!(self.program.solver.types.kind(id), ItemKind::Union(..))
+                && self.program.solver.fields(id)[0].iter().any(|member| {
+                    let member = self.program.normal(subst(*member, &args));
+                    self.scalar(member) == Ok(Type::I64)
+                })
+        })
+    }
+
     fn signature(&mut self, item: ItemId, args: Args) -> Result<Signature> {
         let sig = self.program.solver.fn_item_sig(FnItem::Fn(item), args);
         let mut abi = self.abi(sig, self.entry == Some(item))?;
@@ -241,6 +278,19 @@ impl Module<'_, '_> {
         for ty in sig.inputs() {
             if self.wide(ty) && convention == Convention::Rust {
                 params.extend([self.param(Ty::USIZE())?; 2]);
+            } else if self.integer_pair(ty, convention) {
+                let word = self.param(Ty::USIZE())?;
+                params.push(Param {
+                    pass: Pass::Group {
+                        count: 2,
+                        even: false,
+                    },
+                    ..word
+                });
+                params.push(Param {
+                    pass: Pass::Grouped,
+                    ..word
+                });
             } else if !erased(ty) {
                 let register = self.register_type(ty, convention)?;
                 let mut param = self.param(register.unwrap_or(Ty::USIZE()))?;
@@ -270,6 +320,8 @@ impl Module<'_, '_> {
             }]
         } else if erased(output) {
             vec![]
+        } else if self.integer_pair(output, convention) {
+            vec![self.param(Ty::USIZE())?; 2]
         } else if let Some(register) = self.register_type(output, convention)? {
             vec![self.param(register)?]
         } else {
@@ -553,6 +605,12 @@ impl Module<'_, '_> {
         if let Some(id) = self.symbols.get(&key) {
             return Ok(*id);
         }
+        if self.program.solver.types.lang("drop_glue") == Some(item) {
+            let ty = self.program.normal(args[0].ty());
+            if self.program.solver.needs_drop(0, ty) {
+                return Ok(self.local(Source::Drop(ty), Args::empty()));
+            }
+        }
         let types = &self.program.solver.types;
         let (kind, external) = match types.kind(item) {
             ItemKind::Fn(f) => (SymbolKind::Function, f.body.is_none()),
@@ -681,6 +739,7 @@ pub fn generate(
     program: &mut Program<'_>,
     target: low::Target,
     link: bool,
+    cache: Option<(std::path::PathBuf, u64)>,
 ) -> Result<NativeObject> {
     let root = program.solver.types.session.crates[program.krate as usize].root;
     let mut module = Module {
@@ -897,7 +956,7 @@ pub fn generate(
             "no main or exported functions, add #[unsafe(no_mangle)] to an entry point".into(),
         );
     }
-    let mut scratch = emit::Scratch::default();
+    let mut backend = backend::Backend::new(target, cache)?;
     let mut failures = Vec::new();
     let mut compiled_count = 0;
     while let Some((source, args)) = module.pending.pop() {
@@ -1209,12 +1268,7 @@ pub fn generate(
             let function = lower.function;
             diagnostics(module.program.solver.types.session)?;
             function.check().map_err(|e| format!("{name}: {e}"))?;
-            let compiled = match target.arch {
-                object::Arch::X64 => emit::compile(&function, &target, &mut scratch),
-                object::Arch::Arm64 => super::arm64::emit::compile(&function, &target),
-            }
-            .map_err(|e| format!("{name}: {e}"))?;
-            module.unit.function(symbol, compiled, None);
+            backend.submit(&mut module.unit, symbol, function, name)?;
             compiled_count += 1;
             Ok(())
         })();
@@ -1226,6 +1280,7 @@ pub fn generate(
             failures.push(error);
         }
     }
+    backend.finish(&mut module.unit)?;
     if !failures.is_empty() {
         eprintln!(
             "emitted {compiled_count} functions, {} failures",
@@ -1425,7 +1480,11 @@ impl Lower<'_, '_, '_> {
             {
                 let reg = self.reg(Type::I64);
                 self.function.params.push(reg);
-            } else if param && convention == Convention::Rust && self.module.wide(ty) {
+            } else if param
+                && !erased(ty)
+                && (convention == Convention::Rust && self.module.wide(ty)
+                    || self.module.integer_pair(ty, convention))
+            {
                 for offset in [0, 8] {
                     let reg = self.reg(Type::I64);
                     self.function.params.push(reg);
@@ -1491,7 +1550,7 @@ impl Lower<'_, '_, '_> {
                     if let Stmt::Assign(place, value) = stmt {
                         literals.remove(&place.var);
                         if place.parts.is_empty() && body.vars[place.var as usize].name.is_none() {
-                            let constant = |operand: &Operand| match operand {
+                            let mut constant = |operand: &Operand| match operand {
                                 Operand::Const(c) => match c.kind {
                                     Literal::Str(s) => Some(Const::new(ConstKind::Value(
                                         c.ty,
@@ -1508,6 +1567,15 @@ impl Lower<'_, '_, '_> {
                                         ),
                                     ))),
                                     Literal::Scalar(bits) => Some(Const::scalar(c.ty, bits)),
+                                    Literal::Const(k) if borrowed[place.var as usize] => {
+                                        self.module.program.value(subst(k, &self.args)).ok()
+                                    }
+                                    Literal::Body(source, args) if borrowed[place.var as usize] => {
+                                        self.module
+                                            .program
+                                            .evaluate(source, subst(args, &self.args))
+                                            .ok()
+                                    }
                                     _ => None,
                                 },
                                 Operand::Copy(p) | Operand::Move(p) if p.parts.is_empty() => {
@@ -3483,6 +3551,10 @@ ret"
                 }
                 let results = if self.function.signatures[0].results.is_empty() {
                     List::default()
+                } else if self.function.signatures[0].results.len() == 2 {
+                    let lo = self.read(home, Ty::USIZE())?;
+                    let hi = self.read(self.offset(home, 8)?, Ty::USIZE())?;
+                    self.list(&[Value::Reg(lo), Value::Reg(hi)])
                 } else {
                     let value = if ty.is_unit() {
                         Value::Bits(0)
@@ -5215,7 +5287,14 @@ ret"
                     {
                         let storage = self.storage(ty)?;
                         self.assign_to(storage, ty, &Rvalue::Use(arg.clone()))?;
-                        if let Some(register) = self.module.register_type(ty, sig.convention)? {
+                        if self.module.integer_pair(ty, sig.convention) {
+                            values.push(Value::Reg(self.read(storage, Ty::USIZE())?));
+                            values.push(Value::Reg(
+                                self.read(self.offset(storage, 8)?, Ty::USIZE())?,
+                            ));
+                        } else if let Some(register) =
+                            self.module.register_type(ty, sig.convention)?
+                        {
                             values.push(Value::Reg(self.read(storage, register)?));
                         } else {
                             let Home::Mem(addr) = storage else {
@@ -5250,8 +5329,13 @@ ret"
                 }
                 let args = self.list(&values);
                 let result = sig.results.first().map(|p| self.reg(p.ty));
+                let second = sig.results.get(1).map(|p| self.reg(p.ty));
                 let convention = sig.convention;
-                let results = result.map_or(List::default(), |reg| self.list(&[Value::Reg(reg)]));
+                let results = match (result, second) {
+                    (Some(lo), Some(hi)) => self.list(&[Value::Reg(lo), Value::Reg(hi)]),
+                    (Some(reg), None) => self.list(&[Value::Reg(reg)]),
+                    _ => List::default(),
+                };
                 let signature = self.function.signatures.len() as u32;
                 self.function.signatures.push(sig);
                 self.function.insts.push(Inst::Call {
@@ -5261,7 +5345,11 @@ ret"
                     results,
                     unwind: None,
                 });
-                if let Some(reg) = result {
+                if let (Some(lo), Some(hi)) = (result, second) {
+                    let (dest, _) = self.place(&call.dest)?;
+                    self.write(dest, Ty::USIZE(), Value::Reg(lo))?;
+                    self.write(self.offset(dest, 8)?, Ty::USIZE(), Value::Reg(hi))?;
+                } else if let Some(reg) = result {
                     let (dest, ty) = self.place(&call.dest)?;
                     let ty = self
                         .module

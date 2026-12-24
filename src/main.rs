@@ -13,7 +13,8 @@ Usage: rushc <command> [cargo options]
   native    Compile Rust for x64 or ARM64 (native input.rs [-o file] [--emit=obj])
             Compile workspace targets (native --manifest-path Cargo.toml)
   watch     Fast build on every save
-  release   The project's own release build, for shipping";
+  release   The project's own release build, for shipping
+            Use release --fast for incremental optimized builds without LTO";
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);

@@ -56,6 +56,8 @@ pub fn check(args: &[OsString]) -> Result<bool, String> {
 }
 
 pub fn release(args: &[OsString]) -> Result<bool, String> {
+    let fast = args.first().is_some_and(|arg| arg == "--fast");
+    let args = &args[usize::from(fast)..];
     for arg in args {
         let arg = arg.to_string_lossy();
         if arg.starts_with("--config") || arg.starts_with("--profile") {
@@ -71,7 +73,21 @@ pub fn release(args: &[OsString]) -> Result<bool, String> {
             cargo.env_remove(&name);
         }
     }
-    cargo.args(["build", "--release", "--locked"]).args(args);
+    cargo.args(["build", "--locked"]);
+    if fast {
+        cargo.args(["--profile", "rushc-release"]);
+        for setting in [
+            "profile.rushc-release.inherits=\"release\"",
+            "profile.rushc-release.lto=\"off\"",
+            "profile.rushc-release.codegen-units=16",
+            "profile.rushc-release.incremental=true",
+        ] {
+            cargo.args(["--config", setting]);
+        }
+    } else {
+        cargo.arg("--release");
+    }
+    cargo.args(args);
     finish(cargo)
 }
 

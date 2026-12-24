@@ -160,6 +160,11 @@ impl Emitter<'_> {
         let (mut int, mut fp, mut stack) = (0u8, 0u8, 0u32);
         for (i, (p, &v)) in sig.params.iter().zip(values).enumerate() {
             let var = sig.fixed.is_some_and(|n| i >= n as usize);
+            if let Pass::Group { count, .. } = p.pass
+                && int + count > 8
+            {
+                int = 8;
+            }
             let floats = !p.ty.is_int() && !(self.os == Os::Windows && sig.fixed.is_some());
             let n = if floats { &mut fp } else { &mut int };
             let reg = if p.pass == Pass::ResultAddress && sig.convention != Convention::Rust {
@@ -349,7 +354,7 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
                         }
                         Callee::Symbol(id) | Callee::Import(id) => emit!("bl sym{id}"),
                     }
-                    for &v in &f.values[results.range()] {
+                    for (i, &v) in f.values[results.range()].iter().enumerate() {
                         let Value::Reg(r) = v else {
                             return Err("invalid ARM64 result".into());
                         };
@@ -357,7 +362,7 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
                         if !ty.is_int() {
                             emit!("fmov {}0, {}0", gp(ty), float(ty));
                         }
-                        a.put(r, 0);
+                        a.put(r, i as u8);
                     }
                 }
 
@@ -767,9 +772,9 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
                 emit!("b {label}b{otherwise}");
             }
             Terminator::Return(values) => {
-                if let Some(&v) = f.values[values.range()].first() {
-                    a.get(0, v);
-                    let p = sig.results[0];
+                for (i, &v) in f.values[values.range()].iter().enumerate() {
+                    a.get(i as u8, v);
+                    let p = sig.results[i];
                     if !p.ty.is_int() {
                         emit!("fmov {}0, {}0", float(p.ty), gp(p.ty));
                     } else if p.extend == Extend::Sign {

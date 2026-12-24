@@ -15,6 +15,7 @@ cargo install --locked --path .
 | `rushc native --manifest-path Cargo.toml` | Compile workspace binaries and cdylibs for the host |
 | `rushc watch` | Fast build on every save |
 | `rushc release` | The project's own release build, for shipping |
+| `rushc release --fast` | Optimized rebuilds in `target/rushc-release` with incremental compilation, 16 codegen units and LTO disabled |
 
 The Cargo commands pass extra arguments to Cargo.
 
@@ -31,6 +32,8 @@ Native mode uses Rushc's Rust frontend and machine code generators. It can emit 
 Use a parameterless `fn main()` for an executable, or export functions with `#[unsafe(no_mangle)] pub extern "C" fn` for a C caller. Standalone files use the `core` prelude.
 
 For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path Cargo.toml --locked`. Add `--package=NAME` to select one package. Outputs go in `target/rushc-native` beside the manifest. Windows raw DLL imports require `llvm-dlltool`.
+
+Native workspace builds skip unchanged targets and reuse machine code for unchanged functions when recompiling a target. Set `RUSHC_TIMINGS=1` to print compiled and reused function counts. Removing `target/rushc-native` clears the native cache.
 
 Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answers Cargo's compiler queries, builds and runs build scripts, and compiles reachable Rust code from source, including the standard library. Native dependencies can require additional C build tools. The first build needs access to the dependencies in both the workspace and standard library lockfiles.
 

@@ -26,7 +26,7 @@ pub struct Target {
     pub shared: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Features(pub u128);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,33 +44,33 @@ pub enum Type {
     V512,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Reg(Reg),
     Bits(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Base {
     Reg(Reg),
     Slot(SlotId),
     Symbol(SymbolId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Addr {
     pub base: Base,
     pub index: Option<(Reg, u8)>,
     pub offset: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct List {
     pub start: u32,
     pub len: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unary {
     Neg,
     Not,
@@ -88,7 +88,7 @@ pub enum Unary {
     RoundEven,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
     Add,
     Sub,
@@ -116,7 +116,7 @@ pub enum Binary {
     CopySign,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Overflow {
     AddSigned,
     AddUnsigned,
@@ -126,7 +126,7 @@ pub enum Overflow {
     MulUnsigned,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cond {
     Eq,
     Ne,
@@ -146,7 +146,7 @@ pub enum Cond {
     FloatGe,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Convert {
     Truncate,
     ZeroExtend,
@@ -161,7 +161,7 @@ pub enum Convert {
     Bits,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Order {
     Relaxed,
     Acquire,
@@ -170,7 +170,7 @@ pub enum Order {
     SeqCst,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicOp {
     Swap,
     Add,
@@ -185,7 +185,7 @@ pub enum AtomicOp {
     MinUnsigned,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lane {
     I8,
     I16,
@@ -196,7 +196,7 @@ pub enum Lane {
     F64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reduce {
     Add,
     Mul,
@@ -211,14 +211,14 @@ pub enum Reduce {
     FloatMax,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Callee {
     Symbol(SymbolId),
     Import(SymbolId),
     Reg(Reg),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum Inst {
     Position(u32),
     Copy {
@@ -483,7 +483,7 @@ pub enum Inst {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub enum Terminator {
     Jump(BlockId),
     Test {
@@ -511,7 +511,7 @@ pub enum Terminator {
     Trap,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct Block {
     pub insts: Range<u32>,
     pub terminator: Terminator,
@@ -519,20 +519,20 @@ pub struct Block {
     pub cold: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PadKind {
     Cleanup,
     Terminate,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub struct Pad {
     pub kind: PadKind,
     pub entry: BlockId,
     pub outer: Option<PadId>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub struct Slot {
     pub size: u32,
     pub align: u32,
@@ -578,13 +578,13 @@ pub struct Signature {
     pub fixed: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
     Class(String),
     Named(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AsmOperand {
     In(Place, Value, Type),
     Out {
@@ -604,13 +604,13 @@ pub enum AsmOperand {
     Label(BlockId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AsmPart {
     Text(String),
     Operand(u32, Option<char>),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AsmOptions {
     pub att_syntax: bool,
     pub no_stack: bool,
@@ -619,7 +619,7 @@ pub struct AsmOptions {
     pub no_return: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Asm {
     pub parts: Vec<AsmPart>,
     pub operands: Vec<AsmOperand>,
@@ -629,13 +629,13 @@ pub struct Asm {
     pub unwind: Option<PadId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameUse {
     Normal,
     NoUnwindInfo,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Function {
     pub signature: SignatureId,
     pub features: Features,
@@ -653,7 +653,7 @@ pub struct Function {
     pub frame: FrameUse,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Helper {
     CopyMemory,
     FillMemory,
@@ -679,14 +679,14 @@ pub enum Helper {
     Catch,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Referent {
     Symbol(SymbolId),
     Helper(Helper),
     Piece(u32),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Reference {
     pub at: u32,
     pub kind: super::object::RelocKind,
@@ -694,7 +694,7 @@ pub struct Reference {
     pub addend: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PieceKind {
     Code,
     ReadOnly,
@@ -702,7 +702,7 @@ pub enum PieceKind {
     UnwindIndex,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Piece {
     pub kind: PieceKind,
     pub align: u32,
@@ -710,7 +710,7 @@ pub struct Piece {
     pub references: Vec<Reference>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Compiled {
     pub pieces: Vec<Piece>,
     pub positions: Vec<(u32, u32)>,

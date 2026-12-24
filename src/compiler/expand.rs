@@ -410,7 +410,7 @@ impl Lower<'_> {
 
     pub fn included(&mut self, input: Vec<Token>, at: u32, mark: u32) -> Result<Vec<Token>, Error> {
         let path = self.session.beside(&input, self.site(at), mark)?;
-        match self.session.open_file(&path, at) {
+        match self.session.open_file(self.krate, &path, at) {
             Some(buffer) => Ok(self.session.buffers[buffer as usize].to_vec()),
             None => Err(Error {
                 at,

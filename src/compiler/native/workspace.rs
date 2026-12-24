@@ -1,8 +1,8 @@
 use super::{Options, Program, Session, Solver, Target, codegen, diagnostics, link_object};
 use crate::compiler::ast::ItemKind;
 use crate::compiler::object::Os;
-use crate::compiler::resolve::CrateId;
-use serde::Deserialize;
+use crate::compiler::resolve::{CrateId, input_hash};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::env::{self, consts};
 use std::ffi::OsString;
@@ -236,6 +236,8 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
     }
     let mut hash = DefaultHasher::new();
     result.stdout.hash(&mut hash);
+    metadata.hash(&mut hash);
+    sysroot.hash(&mut hash);
     let compiler = env::current_exe().map_err(|e| e.to_string())?;
     fs::metadata(compiler)
         .and_then(|m| m.modified())
@@ -257,6 +259,8 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
         env::var_os(name).hash(&mut hash);
     }
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let lock = fs::File::create(out.join(".lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
     std::thread::Builder::new()
         .stack_size(128 << 20)
         .spawn(move || {
@@ -274,18 +278,9 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 search: Vec::new(),
                 metadata: HashMap::new(),
                 scripts: HashMap::new(),
+                roots: HashMap::new(),
                 stamp: hash.finish(),
             };
-            for name in ["core", "alloc", "std", "proc_macro"] {
-                if let Some(index) = graph
-                    .units
-                    .iter()
-                    .position(|u| u.is_std && u.target.name == name)
-                {
-                    let id = graph.load(index)?;
-                    graph.library.push((name.to_owned(), id, false));
-                }
-            }
             let mut targets = Vec::new();
             for index in plan.roots {
                 let t = &graph.units[index].target;
@@ -302,15 +297,44 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 } else {
                     continue;
                 };
-                let id = graph.load(index)?;
-                targets.push((id, name, shared));
+                targets.push((index, name, shared));
             }
             if targets.is_empty() {
                 return Err("no binary or cdylib targets found".into());
             }
-            for (id, name, shared) in targets {
+            for (index, name, shared) in targets {
+                let dest = graph.out.join(&name);
+                let record = graph.out.join(format!("{name}.inputs"));
+                if let Ok(bytes) = fs::read(&record)
+                    && let Ok(inputs) = serde_json::from_slice::<Inputs>(&bytes)
+                    && inputs.current(&graph, &dest)
+                {
+                    eprintln!("       Fresh {name}");
+                    continue;
+                }
+                if record.exists() {
+                    fs::remove_file(&record).map_err(|e| e.to_string())?;
+                }
+                if graph.library.is_empty() {
+                    for lib in ["core", "alloc", "std", "proc_macro"] {
+                        if let Some(i) = graph
+                            .units
+                            .iter()
+                            .position(|u| u.is_std && u.target.name == lib)
+                        {
+                            let id = graph.load(i)?;
+                            graph.library.push((lib.to_owned(), id, false));
+                        }
+                    }
+                }
+                let id = graph.load(index)?;
                 eprintln!("   Compiling {name} with rushc");
-                graph.emit(id, graph.out.join(name), shared)?;
+                graph.emit(id, dest.clone(), shared)?;
+                if let Some(inputs) = graph.inputs(index, &dest)
+                    && let Ok(bytes) = serde_json::to_vec(&inputs)
+                {
+                    fs::write(record, bytes).map_err(|e| e.to_string())?;
+                }
             }
             Ok(true)
         })
@@ -333,14 +357,80 @@ struct Graph {
     search: Vec<String>,
     metadata: HashMap<usize, Vec<(String, String)>>,
     scripts: HashMap<usize, String>,
+    roots: HashMap<usize, PathBuf>,
     stamp: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Inputs {
+    stamp: u64,
+    files: HashMap<PathBuf, Option<u64>>,
+    scripts: Vec<(PathBuf, String, String)>,
+}
+
+impl Inputs {
+    fn current(&self, graph: &Graph, dest: &Path) -> bool {
+        self.stamp == graph.stamp
+            && self.files.contains_key(dest)
+            && self
+                .scripts
+                .iter()
+                .all(|(root, text, stamp)| graph.script_stamp(root, text) == *stamp)
+            && self.files.iter().all(|(path, expected)| match expected {
+                None => !path.is_file(),
+                Some(hash) => fs::read(path).is_ok_and(|bytes| input_hash(&bytes) == *hash),
+            })
+    }
+}
+
 impl Graph {
+    fn inputs(&self, index: usize, dest: &Path) -> Option<Inputs> {
+        let mut files = HashMap::new();
+        let mut scripts = Vec::new();
+        let mut pending = vec![index];
+        pending.extend(
+            self.units
+                .iter()
+                .enumerate()
+                .filter_map(|(i, u)| u.is_std.then_some(i)),
+        );
+        let mut seen = BTreeSet::new();
+        while let Some(i) = pending.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let unit = &self.units[i];
+            pending.extend(unit.dependencies.iter().map(|dep| dep.index));
+            if let Some(&id) = self.loaded.get(&i) {
+                files.extend(self.session.crates[id as usize].inputs.clone());
+            }
+            if let Some(text) = self.scripts.get(&i) {
+                let root = &self.roots[&i];
+                if !unit.pkg_id.starts_with("registry+")
+                    && !text.lines().any(|line| {
+                        line.strip_prefix("cargo:")
+                            .is_some_and(|v| v.trim_start_matches(':').starts_with("rerun-if-"))
+                    })
+                {
+                    return None;
+                }
+                scripts.push((root.clone(), text.clone(), self.script_stamp(root, text)));
+            }
+        }
+        files.insert(dest.to_owned(), Some(input_hash(&fs::read(dest).ok()?)));
+        Some(Inputs {
+            stamp: self.stamp,
+            files,
+            scripts,
+        })
+    }
+
     fn script_stamp(&self, root: &Path, text: &str) -> String {
         let mut hash = DefaultHasher::new();
         self.stamp.hash(&mut hash);
         text.hash(&mut hash);
+        let registry = root.join(".cargo-ok").is_file();
+        let mut seen = BTreeSet::new();
         for line in text.lines() {
             let Some(value) = line.strip_prefix("cargo:") else {
                 continue;
@@ -349,10 +439,31 @@ impl Graph {
             if let Some(name) = value.strip_prefix("rerun-if-env-changed=") {
                 env::var_os(name).hash(&mut hash);
             } else if let Some(path) = value.strip_prefix("rerun-if-changed=") {
-                fs::metadata(root.join(path))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .hash(&mut hash);
+                let path = root.join(path);
+                if registry {
+                    fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .hash(&mut hash);
+                    continue;
+                }
+                let mut pending = vec![path];
+                while let Some(path) = pending.pop() {
+                    path.hash(&mut hash);
+                    if path.is_dir() {
+                        if let Ok(dir) = fs::canonicalize(&path)
+                            && seen.insert(dir)
+                            && let Ok(entries) = fs::read_dir(&path)
+                        {
+                            let mut children: Vec<_> =
+                                entries.flatten().map(|e| e.path()).collect();
+                            children.sort();
+                            pending.extend(children);
+                        }
+                    } else {
+                        fs::read(path).ok().hash(&mut hash);
+                    }
+                }
             }
         }
         hash.finish().to_string()
@@ -368,6 +479,8 @@ impl Graph {
                 ..self.target
             },
             !shared,
+            (dest.parent() == Some(&self.out))
+                .then(|| (dest.with_added_extension("code"), self.stamp)),
         )
         .map_err(|e| format!("{}: {e}", dest.display()))?;
         output.libraries.extend(self.links[&id].iter().cloned());
@@ -660,6 +773,7 @@ impl Graph {
             fs::write(stamp, self.script_stamp(root, &text)).map_err(|e| e.to_string())?;
         }
         self.metadata.insert(run, metadata);
+        self.roots.insert(run, root.to_owned());
         self.scripts.insert(run, text);
         Ok(())
     }
