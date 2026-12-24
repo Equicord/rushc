@@ -1,6 +1,6 @@
 use super::ast::*;
 use super::lexer::{Error, Kind};
-use super::token::{Symbol, Token, word};
+use super::token::{Name, Symbol, Token, word};
 
 type Parse<T> = Result<T, Error>;
 
@@ -40,6 +40,34 @@ fn block_like(expr: &Expr) -> bool {
         ExprKind::Attributed(_, expr) => block_like(expr),
         _ => false,
     }
+}
+
+const NOT_A_START: &[&str] = &["!=", "*=", "&=", "<=", "<-", "<<=", "-=", "->", "|="];
+
+pub fn group_end(tokens: &[Token], mut at: usize) -> usize {
+    let mut depth = 0;
+    while at < tokens.len() {
+        match tokens[at].kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    at
+}
+
+pub fn unit_end(tokens: &[Token], mut at: usize) -> usize {
+    if let Kind::Open(_) = tokens[at].kind {
+        return group_end(tokens, at);
+    }
+    while tokens[at].joint && at + 1 < tokens.len() {
+        at += 1;
+    }
+    at + 1
 }
 
 impl<'a> Parser<'a> {
@@ -141,32 +169,44 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn name(&mut self) -> Parse<Symbol> {
+    fn last_name(&self) -> Name {
+        self.tokens[self.at - 1].name()
+    }
+
+    fn captured(&self, fragment: Symbol) -> bool {
+        self.opens(0) && self.tokens[self.at].symbol == fragment
+    }
+
+    fn name(&mut self) -> Parse<Name> {
         if self.is_name(0) {
             self.at += 1;
-            Ok(self.tokens[self.at - 1].symbol)
+            Ok(self.last_name())
         } else {
             self.fail("expected a name")
         }
     }
 
-    fn name_or_underscore(&mut self) -> Parse<Symbol> {
+    fn name_or_underscore(&mut self) -> Parse<Name> {
         if self.eat_word(word::UNDERSCORE) {
-            Ok(word::UNDERSCORE)
+            Ok(self.last_name())
         } else {
             self.name()
         }
     }
 
-    fn lifetime(&mut self) -> Option<Symbol> {
+    fn lifetime(&mut self) -> Option<Name> {
         if self.kind(0) != Some(Kind::Lifetime) {
             return None;
         }
         self.at += 1;
-        Some(self.tokens[self.at - 1].symbol)
+        Some(self.last_name())
     }
 
     fn string(&mut self) -> Option<Symbol> {
+        if self.captured(word::LITERAL) && self.kind(1) == Some(Kind::Str) {
+            self.at += 3;
+            return Some(self.tokens[self.at - 2].symbol);
+        }
         if self.kind(0) != Some(Kind::Str) {
             return None;
         }
@@ -238,19 +278,21 @@ impl<'a> Parser<'a> {
 
     fn is_path_start(&self) -> bool {
         self.is_name(0)
+            || self.captured(word::PATH)
+            || self.captured(word::TY)
             || self.is("<")
             || self.is("::")
             || matches!(
                 self.word(0),
-                word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE
+                word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE | word::DOLLAR_CRATE
             )
     }
 
     fn segment(&mut self, expression: bool) -> Parse<Segment> {
         let name = match self.word(0) {
-            word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE => {
+            word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE | word::DOLLAR_CRATE => {
                 self.at += 1;
-                self.tokens[self.at - 1].symbol
+                self.last_name()
             }
             _ => self.name()?,
         };
@@ -283,47 +325,66 @@ impl<'a> Parser<'a> {
     }
 
     fn path(&mut self, expression: bool) -> Parse<Path> {
-        let at = self.at as u32;
-        let mut segments = Vec::new();
-        let mut qself = None;
-        let mut global = false;
-        if self.eat("<") {
+        let mut path = Path {
+            global: false,
+            qself: None,
+            segments: Vec::new(),
+            at: self.at as u32,
+        };
+        if self.captured(word::PATH) {
+            self.at += 1;
+            path = self.path(false)?;
+            self.close()?;
+        } else if self.captured(word::TY) {
+            self.at += 1;
+            let ty = self.ty()?;
+            self.close()?;
+            match *ty.kind {
+                TypeKind::Path(inner) => path = inner,
+                kind if self.is("::") => {
+                    let ty = Type {
+                        kind: Box::new(kind),
+                        at: ty.at,
+                    };
+                    path.qself = Some(Box::new(QSelf {
+                        ty,
+                        trait_segments: 0,
+                    }));
+                }
+                _ => return self.fail("expected :: after this type"),
+            }
+        } else if self.eat("<") {
             let ty = self.ty()?;
             if self.eat_word(word::AS) {
                 let of = self.path(false)?;
-                global = of.global;
-                segments = of.segments;
+                path.global = of.global;
+                path.segments = of.segments;
             }
             self.expect(">", "expected > to end this type")?;
-            self.expect("::", "expected :: after this type")?;
-            qself = Some(Box::new(QSelf {
+            if !self.is("::") {
+                return self.fail("expected :: after this type");
+            }
+            path.qself = Some(Box::new(QSelf {
                 ty,
-                trait_segments: segments.len(),
+                trait_segments: path.segments.len(),
             }));
         } else {
-            global = self.eat("::");
+            path.global = self.eat("::");
+            path.segments.push(self.segment(expression)?);
         }
-        loop {
-            segments.push(self.segment(expression)?);
-            if !self.is("::")
-                || self.is_at(2, "*")
-                || matches!(self.kind(2), Some(Kind::Open(b'{')))
-            {
-                break;
-            }
+        while self.is("::") && !self.is_at(2, "*") && self.kind(2) != Some(Kind::Open(b'{')) {
             self.at += 2;
+            path.segments.push(self.segment(expression)?);
         }
-        Ok(Path {
-            global,
-            qself,
-            segments,
-            at,
-        })
+        Ok(path)
     }
 
     fn const_arg(&mut self) -> Parse<Expr> {
         let at = self.at as u32;
-        if self.opens(b'{') || self.word(0) == word::CONST {
+        if self.captured(word::EXPR) {
+            return self.primary(ANY);
+        }
+        if self.opens(b'{') || self.captured(word::BLOCK) || self.word(0) == word::CONST {
             let kind = if self.eat_word(word::CONST) {
                 BlockKind::Const
             } else {
@@ -340,6 +401,8 @@ impl<'a> Parser<'a> {
 
     fn is_const_arg(&self) -> bool {
         self.opens(b'{')
+            || self.captured(word::BLOCK)
+            || self.captured(word::EXPR)
             || self.is_literal(0)
             || (self.is("-") && self.is_literal(1))
             || (self.word(0) == word::CONST && self.kind(1) == Some(Kind::Open(b'{')))
@@ -400,7 +463,7 @@ impl<'a> Parser<'a> {
                 while !self.eat(">") {
                     names.push(match self.lifetime() {
                         Some(name) => name,
-                        None if self.eat_word(word::SELF_TYPE) => word::SELF_TYPE,
+                        None if self.eat_word(word::SELF_TYPE) => self.last_name(),
                         None => self.name()?,
                     });
                     self.eat(",");
@@ -562,6 +625,15 @@ impl<'a> Parser<'a> {
 
     fn ty_with(&mut self, plus: bool) -> Parse<Type> {
         let at = self.at as u32;
+        if self.captured(word::TY) {
+            self.at += 1;
+            let ty = self.ty()?;
+            self.close()?;
+            if !self.is("::") && !matches!(*ty.kind, TypeKind::Path(_)) {
+                return Ok(ty);
+            }
+            self.at = at as usize;
+        }
         let kind = if self.eat("&") {
             let lifetime = self.lifetime();
             if self.is_name(0)
@@ -616,6 +688,7 @@ impl<'a> Parser<'a> {
         } else if self.word(0) == word::DYN
             && (self.kind(1) == Some(Kind::Lifetime)
                 || self.kind(1) == Some(Kind::Open(b'('))
+                || self.kind(1) == Some(Kind::Open(0))
                 || self.kind(1) == Some(Kind::Open(b'['))
                 || self.is_name(1)
                 || self.is_at(1, "?")
@@ -624,7 +697,12 @@ impl<'a> Parser<'a> {
                 || self.is_at(1, "<")
                 || matches!(
                     self.word(1),
-                    word::FOR | word::CRATE | word::SUPER | word::SELF | word::CONST
+                    word::FOR
+                        | word::CRATE
+                        | word::DOLLAR_CRATE
+                        | word::SUPER
+                        | word::SELF
+                        | word::CONST
                 ))
         {
             self.at += 1;
@@ -763,6 +841,10 @@ impl<'a> Parser<'a> {
                     | Kind::CStr
             )
         ) || matches!(self.word(ahead), word::TRUE | word::FALSE)
+            || self
+                .tokens
+                .get(self.at + ahead)
+                .is_some_and(|token| token.kind == Kind::Open(0) && token.symbol == word::LITERAL)
     }
 
     fn literal(&mut self) -> Parse<Expr> {
@@ -773,6 +855,12 @@ impl<'a> Parser<'a> {
                 kind: Box::new(ExprKind::Unary(Unary::Neg, value)),
                 at,
             });
+        }
+        if self.captured(word::LITERAL) {
+            self.at += 1;
+            let value = self.literal()?;
+            self.close()?;
+            return Ok(value);
         }
         if !self.is_literal(0) {
             return self.fail("expected a literal");
@@ -819,6 +907,9 @@ impl<'a> Parser<'a> {
 
     fn range_end(&mut self) -> Parse<Option<Expr>> {
         let at = self.at as u32;
+        if self.captured(word::EXPR) {
+            return self.primary(ANY).map(Some);
+        }
         if self.is_literal(0) || self.is("-") {
             return self.literal().map(Some);
         }
@@ -848,6 +939,12 @@ impl<'a> Parser<'a> {
 
     fn pat_no_or(&mut self) -> Parse<Pat> {
         let at = self.at as u32;
+        if self.captured(word::PAT) {
+            self.at += 1;
+            let pat = self.pat()?;
+            self.close()?;
+            return Ok(pat);
+        }
         let kind = if self.eat("..=") || self.eat("...") {
             PatKind::Range(None, self.range_end()?, true)
         } else if self.eat("..") {
@@ -887,7 +984,7 @@ impl<'a> Parser<'a> {
             }
             let ref_mutable = by_ref && self.eat_word(word::MUT);
             let name = if self.eat_word(word::SELF) {
-                word::SELF
+                self.last_name()
             } else {
                 self.name()?
             };
@@ -900,9 +997,10 @@ impl<'a> Parser<'a> {
             }
         } else if self.is_literal(0)
             || self.is("-")
+            || self.captured(word::EXPR)
             || (self.word(0) == word::CONST && self.kind(1) == Some(Kind::Open(b'{')))
         {
-            let start = if self.word(0) == word::CONST {
+            let start = if self.word(0) == word::CONST || self.captured(word::EXPR) {
                 self.const_arg()?
             } else {
                 self.literal()?
@@ -1001,7 +1099,7 @@ impl<'a> Parser<'a> {
             && self.is_at(1, ":")
             && !self.is_at(1, "::");
         if named {
-            let name = self.tokens[self.at].symbol;
+            let name = self.tokens[self.at].name();
             self.at += 2;
             return Ok(FieldPat {
                 attrs,
@@ -1213,13 +1311,40 @@ impl<'a> Parser<'a> {
         match self.kind(0) {
             None | Some(Kind::Close(_) | Kind::OuterDoc | Kind::InnerDoc) => false,
             Some(Kind::Open(b'{')) => !mode.no_struct,
+            Some(Kind::Open(0)) => matches!(
+                self.tokens[self.at].symbol,
+                word::EXPR | word::LITERAL | word::PATH | word::TY | word::BLOCK
+            ),
             Some(Kind::Punct(byte)) => {
-                matches!(byte, b'&' | b'*' | b'-' | b'!' | b'|' | b'<' | b'#')
+                (matches!(byte, b'&' | b'*' | b'-' | b'!' | b'|' | b'<' | b'#')
+                    && !NOT_A_START.iter().any(|text| self.is(text)))
                     || self.is("::")
                     || self.is("..")
             }
             Some(Kind::Ident) => {
-                !matches!(self.word(0), word::AS | word::ELSE | word::IN | word::WHERE)
+                !self.word(0).is_reserved()
+                    || self.is_path_start()
+                    || matches!(
+                        self.word(0),
+                        word::BECOME
+                            | word::BREAK
+                            | word::CONST
+                            | word::CONTINUE
+                            | word::DO
+                            | word::FALSE
+                            | word::FOR
+                            | word::IF
+                            | word::LET
+                            | word::LOOP
+                            | word::MATCH
+                            | word::MOVE
+                            | word::RETURN
+                            | word::STATIC
+                            | word::TRUE
+                            | word::UNSAFE
+                            | word::WHILE
+                            | word::YIELD
+                    )
             }
             _ => true,
         }
@@ -1289,7 +1414,7 @@ impl<'a> Parser<'a> {
                 match self.kind(0) {
                     Some(Kind::Int | Kind::Float) => {
                         self.at += 1;
-                        ExprKind::Field(expr, self.tokens[self.at - 1].symbol)
+                        ExprKind::Field(expr, self.last_name())
                     }
                     _ if self.eat_word(word::AWAIT) => ExprKind::Await(expr),
                     _ if self.eat_word(word::USE) => ExprKind::Use(expr),
@@ -1482,6 +1607,12 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self, mode: Mode) -> Parse<Expr> {
         let at = self.at as u32;
+        if self.captured(word::EXPR) {
+            self.at += 1;
+            let expr = self.expr()?;
+            self.close()?;
+            return Ok(expr);
+        }
         if self.is_literal(0) {
             return self.literal();
         }
@@ -1519,7 +1650,7 @@ impl<'a> Parser<'a> {
                     ExprKind::Array(elements)
                 }
             }
-        } else if self.opens(b'{') {
+        } else if self.opens(b'{') || self.captured(word::BLOCK) {
             ExprKind::Block(None, BlockKind::Plain, self.block()?)
         } else if let Some(label) = self.lifetime() {
             self.expect(":", "expected : after this label")?;
@@ -1572,7 +1703,7 @@ impl<'a> Parser<'a> {
                 }
                 word::BUILTIN if self.is_at(1, "#") => {
                     self.at += 2;
-                    let name = self.name()?;
+                    let name = self.name()?.text;
                     ExprKind::Builtin(name, self.group()?.1)
                 }
                 _ if self.is_path_start() => return self.path_expr(mode),
@@ -1582,7 +1713,7 @@ impl<'a> Parser<'a> {
             let word = self.word(0);
             if matches!(
                 word,
-                word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE
+                word::SELF | word::SELF_TYPE | word::SUPER | word::CRATE | word::DOLLAR_CRATE
             ) {
                 return self.path_expr(mode);
             }
@@ -1671,7 +1802,7 @@ impl<'a> Parser<'a> {
                 }
                 let name = if parser.kind(0) == Some(Kind::Int) {
                     parser.at += 1;
-                    parser.tokens[parser.at - 1].symbol
+                    parser.last_name()
                 } else {
                     parser.name()?
                 };
@@ -1693,6 +1824,12 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self) -> Parse<Block> {
+        if self.captured(word::BLOCK) {
+            self.at += 1;
+            let block = self.block()?;
+            self.close()?;
+            return Ok(block);
+        }
         let at = self.at as u32;
         self.open(b'{', "expected {")?;
         let attrs = self.attrs(true)?;
@@ -1707,57 +1844,180 @@ impl<'a> Parser<'a> {
             if self.eat(";") {
                 continue;
             }
-            let start = self.at;
-            let attrs = self.attrs(false)?;
-            if self.closes() {
-                break;
-            }
-            let is_super = self.word(1) == word::LET && self.eat_word(word::SUPER);
-            if self.eat_word(word::LET) {
-                let pat = self.pat()?;
-                let ty = if self.eat(":") {
-                    Some(self.ty()?)
-                } else {
-                    None
-                };
-                let init = if self.eat("=") {
-                    Some(self.expr()?)
-                } else {
-                    None
-                };
-                let otherwise = if self.eat_word(word::ELSE) {
-                    Some(self.block()?)
-                } else {
-                    None
-                };
-                if !self.closes() {
-                    self.expect(";", "expected ; after this let")?;
-                }
-                stmts.push(Stmt::Let(Box::new(Let {
-                    is_super,
-                    attrs,
-                    pat,
-                    ty,
-                    init,
-                    otherwise,
-                })));
+            if !self.captured(word::STMT) {
+                stmts.push(self.stmt(false)?);
                 continue;
             }
-            if self.is_item() {
-                stmts.push(Stmt::Item(Box::new(self.item(attrs)?)));
-                continue;
-            }
-            self.at = start;
-            let expr = self.expr_with(STATEMENT)?;
-            if self.eat(";") {
-                stmts.push(Stmt::Semi(expr));
-            } else if self.closes() || block_like(&expr) {
-                stmts.push(Stmt::Expr(expr));
-            } else {
-                return self.fail("expected ; or } after this expression");
-            }
+            self.at += 1;
+            let stmt = self.stmt(true)?;
+            self.close()?;
+            stmts.push(match stmt {
+                Stmt::Expr(expr) if self.eat(";") => Stmt::Semi(expr),
+                stmt => stmt,
+            });
         }
         Ok(stmts)
+    }
+
+    fn stmt(&mut self, fragment: bool) -> Parse<Stmt> {
+        let start = self.at;
+        let attrs = self.attrs(false)?;
+        let is_super = self.word(1) == word::LET && self.eat_word(word::SUPER);
+        if self.eat_word(word::LET) {
+            let pat = self.pat()?;
+            let ty = if self.eat(":") {
+                Some(self.ty()?)
+            } else {
+                None
+            };
+            let init = if self.eat("=") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            let otherwise = if self.eat_word(word::ELSE) {
+                Some(self.block()?)
+            } else {
+                None
+            };
+            if !fragment && !self.closes() {
+                self.expect(";", "expected ; after this let")?;
+            }
+            return Ok(Stmt::Let(Box::new(Let {
+                is_super,
+                attrs,
+                pat,
+                ty,
+                init,
+                otherwise,
+            })));
+        }
+        if self.captured(word::ITEM) || self.is_item() {
+            return Ok(Stmt::Item(Box::new(self.item(attrs)?)));
+        }
+        self.at = start;
+        let expr = self.expr_with(STATEMENT)?;
+        if fragment {
+            Ok(Stmt::Expr(expr))
+        } else if self.eat(";") {
+            Ok(Stmt::Semi(expr))
+        } else if self.closes() || block_like(&expr) {
+            Ok(Stmt::Expr(expr))
+        } else {
+            self.fail("expected ; or } after this expression")
+        }
+    }
+
+    pub fn begins_fragment(&self, fragment: Symbol, edition: u16) -> bool {
+        let Some(token) = self.tokens.get(self.at) else {
+            return false;
+        };
+        let word = self.word(0);
+        let captured = |kinds: &[Symbol]| self.opens(0) && kinds.contains(&token.symbol);
+        let ident = matches!(token.kind, Kind::Ident | Kind::RawIdent);
+        let compound = NOT_A_START.iter().any(|text| self.is(text));
+        match fragment {
+            word::EXPR | word::EXPR_2021 if matches!(word, word::UNDERSCORE | word::CONST) => {
+                fragment == word::EXPR && edition >= 2024
+            }
+            word::EXPR | word::EXPR_2021 => word != word::LET && self.begins_expr(ANY),
+            word::TY => {
+                self.is_path_start() && !compound
+                    || self.opens(b'(')
+                    || self.opens(b'[')
+                    || token.kind == Kind::Lifetime
+                    || matches!(token.kind, Kind::Punct(b'!' | b'*' | b'&' | b'?')) && !compound
+                    || matches!(
+                        word,
+                        word::UNDERSCORE
+                            | word::FOR
+                            | word::IMPL
+                            | word::FN
+                            | word::UNSAFE
+                            | word::EXTERN
+                            | word::TYPEOF
+                    )
+            }
+            word::PAT | word::PAT_PARAM => {
+                ident
+                    || captured(&[word::PAT, word::EXPR, word::PATH, word::TY])
+                    || self.opens(b'(')
+                    || self.opens(b'[')
+                    || self.is_literal(0)
+                    || self.is("::")
+                    || self.is("..")
+                    || matches!(token.kind, Kind::Punct(b'&' | b'-' | b'<')) && !compound
+                    || self.is("|") && !token.joint && fragment == word::PAT && edition >= 2021
+            }
+            word::PATH => ident || self.is("::") || captured(&[word::PATH, word::TY]),
+            word::META => ident || self.is("::") || captured(&[word::META, word::PATH]),
+            word::BLOCK => self.opens(b'{') || captured(&[word::BLOCK]),
+            word::VIS => {
+                ident || self.is(",") || self.opens(0) || self.begins_fragment(word::TY, edition)
+            }
+            word::LITERAL => self.is_literal(0) || self.is("-") && !token.joint,
+            word::LIFETIME => token.kind == Kind::Lifetime,
+            word::IDENT => ident && word != word::UNDERSCORE,
+            _ => !self.closes(),
+        }
+    }
+
+    pub fn fragment(&mut self, fragment: Symbol) -> Parse<usize> {
+        match fragment {
+            word::EXPR | word::EXPR_2021 => drop(self.expr()?),
+            word::TY => drop(self.ty_no_plus()?),
+            word::PAT => drop(self.pat()?),
+            word::PAT_PARAM => drop(self.pat_no_or()?),
+            word::PATH => drop(self.path(false)?),
+            word::BLOCK => drop(self.block()?),
+            word::LITERAL => drop(self.literal()?),
+            word::VIS => drop(self.vis()?),
+            word::STMT if !self.captured(word::STMT) => drop(self.stmt(true)?),
+            word::ITEM => {
+                let attrs = self.attrs(false)?;
+                self.item(attrs)?;
+            }
+            word::META if !self.captured(word::META) => {
+                self.eat_word(word::UNSAFE);
+                if self.opens(b'(') {
+                    self.group()?;
+                } else {
+                    self.path(true)?;
+                    if self.eat("=") {
+                        self.expr()?;
+                    } else if matches!(self.kind(0), Some(Kind::Open(_))) {
+                        self.group()?;
+                    }
+                }
+            }
+            _ => self.at = unit_end(self.tokens, self.at),
+        }
+        Ok(self.at)
+    }
+
+    #[cfg(test)]
+    pub fn any(&mut self) -> Parse<()> {
+        let mut furthest = Error { at: 0, message: "" };
+        let mut depth = 0;
+        for attempt in 0..5 {
+            self.at = 0;
+            let result = match attempt {
+                0 => self.items().map(drop),
+                1 => self.stmts().map(drop),
+                2 => self.expr().map(drop),
+                3 => self.ty().map(drop),
+                _ => self.pat().map(drop),
+            };
+            match result {
+                Ok(()) if self.at == self.tokens.len() => return Ok(()),
+                Err(error) if self.at >= depth => {
+                    depth = self.at;
+                    furthest = error;
+                }
+                _ => {}
+            }
+        }
+        Err(furthest)
     }
 
     fn is_item(&self) -> bool {
@@ -1802,10 +2062,6 @@ impl<'a> Parser<'a> {
     }
 
     fn vis(&mut self) -> Parse<Vis> {
-        if self.word(0) == word::CRATE && !self.is_at(1, "::") {
-            self.at += 1;
-            return Ok(Vis::Public);
-        }
         if !self.eat_word(word::PUB) {
             return Ok(Vis::Private);
         }
@@ -1856,7 +2112,14 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    fn item(&mut self, attrs: Vec<Attr>) -> Parse<Item> {
+    fn item(&mut self, mut attrs: Vec<Attr>) -> Parse<Item> {
+        if self.captured(word::ITEM) {
+            self.at += 1;
+            attrs.extend(self.attrs(false)?);
+            let item = self.item(attrs)?;
+            self.close()?;
+            return Ok(item);
+        }
         let at = self.at as u32;
         let vis = self.vis()?;
         if self.word(0) == word::IMPL && self.kind(1) == Some(Kind::Open(b'(')) {
@@ -1895,6 +2158,8 @@ impl<'a> Parser<'a> {
                     ahead += 1;
                     if self.kind(ahead) == Some(Kind::Str) {
                         ahead += 1;
+                    } else if self.kind(ahead) == Some(Kind::Open(0)) {
+                        ahead += 3;
                     }
                 }
                 _ => return false,
@@ -1902,7 +2167,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn item_kind(&mut self) -> Parse<(Symbol, ItemKind)> {
+    fn item_kind(&mut self) -> Parse<(Name, ItemKind)> {
         if self.is_fn() {
             return self.function();
         }
@@ -1949,7 +2214,7 @@ impl<'a> Parser<'a> {
         match word {
             word::EXTERN if self.eat_word(word::CRATE) => {
                 let name = if self.eat_word(word::SELF) {
-                    word::SELF
+                    self.last_name()
                 } else {
                     self.name()?
                 };
@@ -1963,12 +2228,12 @@ impl<'a> Parser<'a> {
             }
             word::EXTERN => {
                 let abi = self.string();
-                Ok((word::EMPTY, ItemKind::Extern(abi, self.body()?)))
+                Ok((Name::NONE, ItemKind::Extern(abi, self.body()?)))
             }
             word::USE => {
                 let tree = self.use_tree()?;
                 self.semicolon()?;
-                Ok((word::EMPTY, ItemKind::Use(tree)))
+                Ok((Name::NONE, ItemKind::Use(tree)))
             }
             word::MOD => {
                 let name = self.name()?;
@@ -2142,7 +2407,7 @@ impl<'a> Parser<'a> {
                 generics.clauses = self.where_clauses()?;
                 let items = self.body()?;
                 Ok((
-                    word::EMPTY,
+                    Name::NONE,
                     ItemKind::Impl(Box::new(Impl {
                         is_unsafe,
                         is_const,
@@ -2164,7 +2429,7 @@ impl<'a> Parser<'a> {
                 let name = if self.is_name(0) {
                     self.name()?
                 } else {
-                    word::EMPTY
+                    Name::NONE
                 };
                 let (delimiter, body) = self.group()?;
                 if delimiter != b'{' {
@@ -2204,8 +2469,25 @@ impl<'a> Parser<'a> {
     }
 
     fn use_tree(&mut self) -> Parse<UseTree> {
-        let global = self.eat("::");
+        let mut global = self.eat("::");
         let mut prefix = Vec::new();
+        if self.captured(word::PATH) {
+            let path = self.path(false)?;
+            global = path.global;
+            prefix.extend(path.segments.iter().map(|segment| segment.name));
+            if !self.eat("::") {
+                let alias = if self.eat_word(word::AS) {
+                    Some(self.name_or_underscore()?)
+                } else {
+                    None
+                };
+                return Ok(UseTree {
+                    global,
+                    prefix,
+                    kind: UseKind::Single(alias),
+                });
+            }
+        }
         loop {
             if self.eat("*") {
                 return Ok(UseTree {
@@ -2224,9 +2506,9 @@ impl<'a> Parser<'a> {
                 });
             }
             prefix.push(match self.word(0) {
-                word @ (word::SELF | word::SUPER | word::CRATE | word::SELF_TYPE) => {
+                word::SELF | word::SUPER | word::CRATE | word::SELF_TYPE | word::DOLLAR_CRATE => {
                     self.at += 1;
-                    word
+                    self.last_name()
                 }
                 _ => self.name()?,
             });
@@ -2284,7 +2566,7 @@ impl<'a> Parser<'a> {
             Ok(Field {
                 attrs,
                 vis,
-                name: word::EMPTY,
+                name: Name::NONE,
                 ty,
                 default,
             })
@@ -2338,7 +2620,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn function(&mut self) -> Parse<(Symbol, ItemKind)> {
+    fn function(&mut self) -> Parse<(Name, ItemKind)> {
         let (mut is_const, mut is_async, mut is_gen) = (false, false, false);
         let (mut is_unsafe, mut is_safe, mut is_extern, mut abi) = (false, false, false, None);
         while !self.eat_word(word::FN) {
@@ -2440,7 +2722,7 @@ mod tests {
             ExprKind::Path(path) => path
                 .segments
                 .iter()
-                .map(|segment| names.text(segment.name))
+                .map(|segment| names.text(segment.name.text))
                 .collect::<Vec<_>>()
                 .join("::"),
             ExprKind::Unary(op, a) => format!("({op:?} {})", s(a)),
@@ -2451,11 +2733,11 @@ mod tests {
             ExprKind::Range(a, b, _) => format!("({}..{})", o(a), o(b)),
             ExprKind::Ref(_, a) => format!("(& {})", s(a)),
             ExprKind::Paren(a) => s(a),
-            ExprKind::Field(a, name) => format!("{}.{}", s(a), names.text(*name)),
+            ExprKind::Field(a, name) => format!("{}.{}", s(a), names.text(name.text)),
             ExprKind::Try(a) => format!("{}?", s(a)),
             ExprKind::Call(a, _) => format!("{}()", s(a)),
             ExprKind::MethodCall(a, segment, _) => {
-                format!("{}.{}()", s(a), names.text(segment.name))
+                format!("{}.{}()", s(a), names.text(segment.name.text))
             }
             ExprKind::Closure(closure) => format!("(|| {})", s(&closure.body)),
             ExprKind::Return(a) => format!("(return {})", o(a)),

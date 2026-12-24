@@ -1,5 +1,5 @@
 use super::lexer::Kind;
-use super::token::Symbol;
+use super::token::{Name, Symbol};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -29,7 +29,7 @@ pub struct QSelf {
 
 #[derive(Debug)]
 pub struct Segment {
-    pub name: Symbol,
+    pub name: Name,
     pub args: Option<Box<Args>>,
 }
 
@@ -42,7 +42,7 @@ pub enum Args {
 
 #[derive(Debug)]
 pub enum Arg {
-    Lifetime(Symbol),
+    Lifetime(Name),
     Type(Type),
     Const(Expr),
     Equals(Segment, Term),
@@ -71,8 +71,8 @@ pub struct Type {
 #[derive(Debug)]
 pub enum TypeKind {
     Path(Path),
-    Ref(Option<Symbol>, bool, Type),
-    PinRef(Option<Symbol>, bool, Type),
+    Ref(Option<Name>, bool, Type),
+    PinRef(Option<Name>, bool, Type),
     Ptr(bool, Type),
     Slice(Type),
     Array(Type, Expr),
@@ -99,9 +99,9 @@ pub struct FnPtr {
 
 #[derive(Debug)]
 pub enum Bound {
-    Lifetime(Symbol),
+    Lifetime(Name),
     Trait(Box<TraitBound>),
-    Use(Vec<Symbol>),
+    Use(Vec<Name>),
 }
 
 #[derive(Debug)]
@@ -130,7 +130,7 @@ pub enum Polarity {
 #[derive(Debug)]
 pub struct GenericParam {
     pub attrs: Vec<Attr>,
-    pub name: Symbol,
+    pub name: Name,
     pub kind: GenericKind,
 }
 
@@ -149,7 +149,7 @@ pub struct Generics {
 
 #[derive(Debug)]
 pub enum Clause {
-    Lifetime(Symbol, Vec<Bound>),
+    Lifetime(Name, Vec<Bound>),
     Type(Vec<GenericParam>, Type, Vec<Bound>),
 }
 
@@ -168,7 +168,7 @@ pub enum PatKind {
         by_ref: bool,
         mutable: bool,
         ref_mutable: bool,
-        name: Symbol,
+        name: Name,
         sub: Option<Pat>,
     },
     Expr(Expr),
@@ -188,7 +188,7 @@ pub enum PatKind {
 #[derive(Debug)]
 pub struct FieldPat {
     pub attrs: Vec<Attr>,
-    pub name: Symbol,
+    pub name: Name,
     pub pat: Pat,
 }
 
@@ -248,7 +248,7 @@ pub enum ExprKind {
     Cast(Expr, Type),
     Call(Expr, Vec<Expr>),
     MethodCall(Expr, Segment, Vec<Expr>),
-    Field(Expr, Symbol),
+    Field(Expr, Name),
     Index(Expr, Expr),
     Range(Option<Expr>, Option<Expr>, bool),
     Ref(bool, Expr),
@@ -259,17 +259,17 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     Repeat(Expr, Expr),
     Struct(Path, Vec<FieldExpr>, Rest),
-    Block(Option<Symbol>, BlockKind, Block),
+    Block(Option<Name>, BlockKind, Block),
     If(Expr, Block, Option<Expr>),
     Let(Pat, Expr),
-    While(Option<Symbol>, Expr, Block),
-    Loop(Option<Symbol>, Block),
-    For(Option<Symbol>, Pat, Expr, Block),
+    While(Option<Name>, Expr, Block),
+    Loop(Option<Name>, Block),
+    For(Option<Name>, Pat, Expr, Block),
     Match(Expr, Vec<Arm>),
     Closure(Closure),
     Return(Option<Expr>),
-    Break(Option<Symbol>, Option<Expr>),
-    Continue(Option<Symbol>),
+    Break(Option<Name>, Option<Expr>),
+    Continue(Option<Name>),
     Yield(Option<Expr>),
     Yeet(Option<Expr>),
     Become(Expr),
@@ -292,7 +292,7 @@ pub enum Rest {
 #[derive(Debug)]
 pub struct FieldExpr {
     pub attrs: Vec<Attr>,
-    pub name: Symbol,
+    pub name: Name,
     pub value: Option<Expr>,
 }
 
@@ -355,14 +355,14 @@ pub struct Item {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
     pub is_default: bool,
-    pub name: Symbol,
+    pub name: Name,
     pub kind: ItemKind,
     pub at: u32,
 }
 
 #[derive(Debug)]
 pub enum ItemKind {
-    ExternCrate(Symbol),
+    ExternCrate(Name),
     Use(UseTree),
     Static {
         mutable: bool,
@@ -396,13 +396,13 @@ pub enum ItemKind {
 #[derive(Debug)]
 pub struct UseTree {
     pub global: bool,
-    pub prefix: Vec<Symbol>,
+    pub prefix: Vec<Name>,
     pub kind: UseKind,
 }
 
 #[derive(Debug)]
 pub enum UseKind {
-    Single(Option<Symbol>),
+    Single(Option<Name>),
     Glob,
     Group(Vec<UseTree>),
 }
@@ -427,7 +427,7 @@ pub struct Fn {
 #[derive(Debug)]
 pub struct Receiver {
     pub attrs: Vec<Attr>,
-    pub reference: Option<Option<Symbol>>,
+    pub reference: Option<Option<Name>>,
     pub pinned: bool,
     pub mutable: bool,
     pub ty: Option<Type>,
@@ -443,7 +443,7 @@ pub struct Param {
 #[derive(Debug)]
 pub struct Variant {
     pub attrs: Vec<Attr>,
-    pub name: Symbol,
+    pub name: Name,
     pub fields: Fields,
     pub value: Option<Expr>,
 }
@@ -459,7 +459,7 @@ pub enum Fields {
 pub struct Field {
     pub attrs: Vec<Attr>,
     pub vis: Vis,
-    pub name: Symbol,
+    pub name: Name,
     pub ty: Type,
     pub default: Option<Expr>,
 }
