@@ -1,5 +1,4 @@
 mod cargo;
-#[cfg(test)]
 mod compiler;
 mod watch;
 
@@ -11,6 +10,7 @@ Usage: rushc <command> [cargo options]
   build     Fast build into target/rushc
   run       Fast build, then run
   check     Type-check only
+  native    Compile a Rust file for x64 (native input.rs [-o file] [--emit=obj])
   watch     Fast build on every save
   release   The project's own release build, for shipping";
 
@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         Some("build") => cargo::fast("build", &rest),
         Some("run") => cargo::fast("run", &rest),
         Some("check") => cargo::check(&rest),
+        Some("native") => compiler::native::compile(rest),
         Some("watch") => watch::watch(&rest),
         Some("release") => cargo::release(&rest),
         Some("--version" | "-V") => {

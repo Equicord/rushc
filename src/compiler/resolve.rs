@@ -575,7 +575,7 @@ impl Session {
         self.crates[krate as usize].features.extend(enabled);
         let implied: &[Symbol] = if has(word::NO_CORE) {
             &[]
-        } else if has(word::NO_STD) {
+        } else if options.no_std || has(word::NO_STD) {
             &[word::CORE]
         } else {
             &[word::CORE, word::STD]

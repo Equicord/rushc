@@ -6,6 +6,7 @@ pub struct Options {
     pub name: String,
     pub root: PathBuf,
     pub edition: u16,
+    pub no_std: bool,
     pub test: bool,
     pub crate_types: Vec<String>,
     pub cfg: Vec<String>,

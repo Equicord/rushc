@@ -25,5 +25,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
+      - if: runner.arch == 'X64'
+        run: |
+          rustup component add rust-src
+          cargo test --locked --test native -- --ignored
       - run: cargo run --locked -- run -- --version
       - run: cargo run --locked -- release

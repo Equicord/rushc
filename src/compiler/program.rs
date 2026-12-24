@@ -284,7 +284,7 @@ impl<'s> Program<'s> {
         self.evaluate(source, *args)
     }
 
-    fn evaluate(&mut self, source: Source, args: Args) -> Result<Const, Fault> {
+    pub fn evaluate(&mut self, source: Source, args: Args) -> Result<Const, Fault> {
         let key = (source, args);
         if let Some(found) = self.values.get(&key) {
             return found.clone();
