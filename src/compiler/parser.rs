@@ -848,9 +848,7 @@ impl<'a> Parser<'a> {
 
     fn pat_no_or(&mut self) -> Parse<Pat> {
         let at = self.at as u32;
-        let kind = if self.eat("..=") {
-            PatKind::Range(None, self.range_end()?, true)
-        } else if self.eat("...") {
+        let kind = if self.eat("..=") || self.eat("...") {
             PatKind::Range(None, self.range_end()?, true)
         } else if self.eat("..") {
             match self.range_end()? {
@@ -1448,9 +1446,9 @@ impl<'a> Parser<'a> {
                 return self.fail("expected , or | in these closure parameters");
             }
         }
-        let at = self.at as u32 + 2;
         let (output, body) = if self.eat("->") {
             let output = self.ty_no_plus()?;
+            let at = self.at as u32;
             let kind = ExprKind::Block(None, BlockKind::Plain, self.block()?);
             (
                 Some(output),
