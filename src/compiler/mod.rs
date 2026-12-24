@@ -8,6 +8,7 @@ mod hir;
 mod lexer;
 mod lower;
 mod macros;
+mod object;
 mod parser;
 mod resolve;
 mod token;

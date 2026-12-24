@@ -2274,7 +2274,7 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::hir::{self, Target};
+    use crate::compiler::hir;
     use std::process::Command;
     use std::time::Instant;
 
