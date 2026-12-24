@@ -1,6 +1,6 @@
 use super::ast::{ItemKind, Polarity};
 use super::hir::{self, GenericKind, Lifetime, Signature, SignatureKind, Target, Tree, TypeKind};
-use super::resolve::{ItemId, Res, Session};
+use super::resolve::{CrateId, ItemId, Res, Session};
 use super::token::{Symbol, word};
 use super::ty::*;
 use std::mem::replace;
@@ -163,6 +163,30 @@ impl<'s> Types<'s> {
 
     pub fn parent(&self, item: ItemId) -> Option<ItemId> {
         self.session.items[item as usize].parent
+    }
+
+    pub fn crate_of(&self, item: ItemId) -> CrateId {
+        let module = self.session.items[item as usize].module;
+        self.session.modules[module as usize].krate
+    }
+
+    pub fn is_default(&self, item: ItemId) -> bool {
+        self.session.items[item as usize].item.is_default
+    }
+
+    pub fn attribute_words(&self, item: ItemId, name: &str) -> Vec<Symbol> {
+        let data = &self.session.items[item as usize];
+        let tokens = &self.session.buffers[data.buffer as usize];
+        data.metas
+            .iter()
+            .map(|meta| &tokens[meta.start as usize..meta.end as usize])
+            .filter(|meta| self.session.interner.text(meta[0].symbol) == name)
+            .flat_map(|meta| meta.iter().map(|token| token.symbol))
+            .collect()
+    }
+
+    pub fn has_attribute(&self, item: ItemId, name: &str) -> bool {
+        !self.attribute_words(item, name).is_empty()
     }
 
     pub fn is_trait(&self, item: ItemId) -> bool {

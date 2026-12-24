@@ -2273,6 +2273,7 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::solve::{Solver, check_impls};
     use super::*;
     use crate::compiler::collect::Types;
     use crate::compiler::hir;
@@ -2734,6 +2735,12 @@ mod tests {
                     let text = lists.remove(krate).unwrap_or_default();
                     std::fs::write(folder.join(name), text).unwrap();
                 }
+            }
+            if std::env::var_os("RUSHC_SOLVE").is_some() {
+                let start = Instant::now();
+                let mut solver = Solver::new(&mut session);
+                println!("impls listed in {:?}", start.elapsed());
+                check_impls(&mut solver);
             }
             let mut kinds: HashMap<String, (usize, u32)> = HashMap::new();
             for problem in &session.problems {

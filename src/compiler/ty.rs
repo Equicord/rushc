@@ -59,6 +59,8 @@ impl Flags {
     pub const FREE_REGION: Flags = Flags(64);
     pub const ERROR: Flags = Flags(128);
     pub const SELF: Flags = Flags(256);
+    pub const REGION: Flags = Flags(512);
+    pub const CLOSURE: Flags = Flags(1024);
 
     pub fn has(self, other: Flags) -> bool {
         self.0 & other.0 != 0
@@ -339,9 +341,11 @@ static LISTS: LazyLock<Mutex<Table<&'static [Arg]>>> = LazyLock::new(Mutex::defa
 fn region_info(region: Region) -> (Flags, u32) {
     match region {
         Region::Erased => (Flags::NONE, 0),
-        Region::Static | Region::Anon(_) | Region::Var(_) => (Flags::FREE_REGION, 0),
-        Region::Param(_) => (Flags::FREE_REGION | Flags::REGION_PARAM, 0),
-        Region::Bound(depth, _) => (Flags::NONE, depth + 1),
+        Region::Static | Region::Anon(_) | Region::Var(_) => {
+            (Flags::FREE_REGION | Flags::REGION, 0)
+        }
+        Region::Param(_) => (Flags::FREE_REGION | Flags::REGION | Flags::REGION_PARAM, 0),
+        Region::Bound(depth, _) => (Flags::REGION, depth + 1),
     }
 }
 
@@ -399,11 +403,10 @@ impl TyKind {
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::Foreign(_) => (Flags::NONE, 0),
-            TyKind::Adt(_, list)
-            | TyKind::Tuple(list)
-            | TyKind::FnDef(_, list)
-            | TyKind::Closure(_, list)
-            | TyKind::Coroutine(_, list) => args(list),
+            TyKind::Adt(_, list) | TyKind::Tuple(list) | TyKind::FnDef(_, list) => args(list),
+            TyKind::Closure(_, list) | TyKind::Coroutine(_, list) => {
+                join([args(list), (Flags::CLOSURE, 0)])
+            }
             TyKind::Ref(region, inner, _) => join([region_info(*region), ty(inner)]),
             TyKind::Ptr(inner, _) | TyKind::Slice(inner) => ty(inner),
             TyKind::Array(inner, count) => join([ty(inner), konst(count)]),
@@ -990,4 +993,27 @@ pub fn erase<T: Fold>(value: T) -> T {
         return value;
     }
     value.fold(&mut Erase)
+}
+
+struct Strip;
+
+impl Folder for Strip {
+    fn ty(&mut self, ty: Ty) -> Ty {
+        if ty.has(Flags::REGION) {
+            ty.fold_parts(self)
+        } else {
+            ty
+        }
+    }
+
+    fn region(&mut self, _: Region) -> Region {
+        Region::Erased
+    }
+}
+
+pub fn strip<T: Fold>(value: T) -> T {
+    if !value.all_flags().has(Flags::REGION) {
+        return value;
+    }
+    value.fold(&mut Strip)
 }
