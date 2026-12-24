@@ -750,7 +750,7 @@ pub fn generate(
     release: bool,
 ) -> Result<NativeObject> {
     let root = program.solver.types.session.crates[program.krate as usize].root;
-    let mut plan = cache.as_ref().and_then(|(path, version, stamp)| {
+    let plan = cache.as_ref().and_then(|(path, version, stamp)| {
         let (key, bodies) = program
             .solver
             .types
@@ -762,7 +762,6 @@ pub fn generate(
             version: *version,
             limit: program.solver.types.session.items.len() as ItemId,
             bodies,
-            symbols: Map::default(),
         })
     });
     if let Some(plan) = &plan {
@@ -1251,20 +1250,13 @@ pub fn generate(
             if let Some(start) = start {
                 lowering += start.elapsed();
             }
-            let defer = if let Some(plan) = &mut plan
-                && let Source::Item(item) = source
-                && args.is_empty()
-                && module.unit.symbol_count() - before == module.pending.len() - pending
-                && module.pending[pending..].iter().all(|(source, args)| {
-                    matches!(source, Source::Item(item) if *item < plan.limit) && args.is_empty()
-                })
-                && plan.bodies.contains_key(&item)
-            {
-                plan.symbols.insert(item, symbol);
-                true
-            } else {
-                false
-            };
+            let defer = plan.as_ref().is_some_and(|plan| {
+                matches!(source, Source::Item(item) if plan.bodies.contains_key(&item))
+                    && module.unit.symbol_count() - before == module.pending.len() - pending
+                    && module.pending[pending..].iter().all(
+                        |(source, _)| matches!(source, Source::Item(item) if *item < plan.limit),
+                    )
+            });
             backend.submit(&mut module.unit, symbol, function, name, defer)?;
             compiled_count += 1;
             Ok(())

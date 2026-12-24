@@ -341,14 +341,23 @@ impl Session {
         let mut inputs = root.inputs.clone();
         let mut by_file = HashMap::<BufferId, Vec<_>>::new();
         for (id, data) in self.items.iter().enumerate() {
-            if self.modules[data.module as usize].krate != krate || data.parent.is_some() {
+            if self.modules[data.module as usize].krate != krate {
+                continue;
+            }
+            if let Some(owner) = data.parent
+                && match &self.items[owner as usize].item.kind {
+                    ItemKind::Impl(i) => i.is_const,
+                    ItemKind::Trait(t) => t.is_const,
+                    _ => true,
+                }
+            {
                 continue;
             }
             let ItemKind::Fn(f) = &data.item.kind else {
                 continue;
             };
             let Some(body) = &f.body else { continue };
-            if f.is_const || f.is_async || f.is_gen || !f.generics.params.is_empty() {
+            if f.is_const || f.is_async || f.is_gen {
                 continue;
             }
             let tokens = &self.buffers[data.buffer as usize];

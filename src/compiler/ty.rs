@@ -137,7 +137,7 @@ handle!(Ty, TyKind);
 handle!(Const, ConstKind);
 handle!(Args, &'static [Arg]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Int {
     I8,
     I16,
@@ -169,7 +169,7 @@ impl Int {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Float {
     F16,
     F32,

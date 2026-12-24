@@ -592,7 +592,7 @@ fn main() -> i32 {{ {call}() }}
         if result == 2 {
             assert!(log.contains("resolved crates for rebind"), "{log}");
             assert!(
-                log.contains("Bodies: 1 checked and lowered, 2 reused"),
+                log.contains("Bodies: 1 checked, 1 lowered, 2 reused"),
                 "{log}"
             );
             assert!(log.contains("Functions: 0 compiled"), "{log}");
@@ -668,7 +668,7 @@ fn main() -> i32 {{ value() + extra() + include_bytes!("delta")[0] as i32 }}
         if reused {
             let changed = if value == "15" { 2 } else { 1 };
             assert!(
-                log.contains(&format!("Bodies: {changed} checked and lowered")),
+                log.contains(&format!("Bodies: {changed} checked, {changed} lowered")),
                 "{value} {log}"
             );
         }
@@ -676,6 +676,91 @@ fn main() -> i32 {{ value() + extra() + include_bytes!("delta")[0] as i32 }}
             Command::new(&exe).status().unwrap().code(),
             Some(status),
             "{value}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
+fn native_incremental_instances() {
+    let dir = std::env::temp_dir().join(format!("rushc-instances-{}", std::process::id()));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='instances'\nversion='0.0.1'\nedition='2024'",
+    )
+    .unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
+    compile
+        .current_dir(&dir)
+        .env("RUSTC", dir.join("missing-rustc"))
+        .env("RUSHC_TIMINGS", "1")
+        .args(["native", "--manifest-path", "Cargo.toml", "--offline"]);
+    let exe = dir.join(format!(
+        "target/rushc-native/instances{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let mut src = r#"
+struct Pair<T>(T, T);
+impl<T: Copy> Pair<T> {
+    fn get(&self) -> T { self.0 }
+}
+struct Offset(i32);
+impl Offset {
+    fn value(&self) -> i32 { self.0 }
+    fn pick<T: Copy>(&self, a: T, b: T) -> T { choose(a, b) }
+}
+trait Score {
+    fn score(&self) -> i32 { 1 }
+}
+impl Score for Offset {}
+fn choose<T: Copy>(a: T, b: T) -> T { a }
+fn size<const N: usize>() -> i32 { N as i32 }
+fn unused<T>(arg: T) -> T { arg }
+fn marker<T>(_: T) -> i32 { 0 }
+fn main() -> i32 {
+    let offset = Offset(3);
+    offset.value() + offset.score()
+        + offset.pick(4i32, 8) + offset.pick(5u8, 10) as i32
+        + Pair(1i32, 2).get() + Pair(3u8, 7).get() as i32
+        + size::<2>() + size::<5>() + marker(1u32) + marker(|| 3)
+}
+"#
+    .to_owned();
+    for (from, to, expected, count) in [
+        ("", "", 24, None),
+        ("i32 { self.0 }", "i32 { 6 }", 27, Some(1)),
+        ("T { a }", "T { b }", 36, Some(2)),
+        ("choose(a, b)", "choose(b, a)", 27, Some(2)),
+        ("T { self.0 }", "T { self.1 }", 32, Some(2)),
+        ("i32 { 1 }", "i32 { 9 }", 40, Some(1)),
+        ("N as i32", "0", 33, Some(2)),
+        ("T { b }", "T { false }", 33, None),
+        ("T { false }", "T { a }", 42, Some(2)),
+        ("T { arg }", "T { return arg }", 42, Some(0)),
+        ("T { return arg }", "T { false }", 42, None),
+        ("T { false }", "T { arg }", 42, Some(0)),
+        ("_: T) -> i32 { 0 }", "_: T) -> i32 { 2 }", 46, None),
+        ("T: Copy> Pair", "T: Copy + Sized> Pair", 46, None),
+    ] {
+        assert!(src.contains(from));
+        src = src.replacen(from, to, 1);
+        fs::write(dir.join("src/main.rs"), &src).unwrap();
+        let output = compile.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !to.contains("false"), "{to} {log}");
+        assert_eq!(log.contains("Bodies:"), count.is_some(), "{to} {log}");
+        if let Some(count) = count {
+            assert!(
+                log.contains(&format!("Bodies: 1 checked, {count} lowered")),
+                "{to} {log}"
+            );
+        }
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(expected),
+            "{to} {log}"
         );
     }
     fs::remove_dir_all(dir).unwrap();
