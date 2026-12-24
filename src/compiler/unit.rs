@@ -59,17 +59,22 @@ impl Unit {
 
     pub fn function(&mut self, symbol: SymbolId, compiled: Compiled, group: Option<Group>) {
         let windows = self.object.os == Os::Windows;
-        let code_symbol =
-            if windows || self.object.symbols[symbol as usize].linkage == Linkage::Local {
-                symbol
-            } else {
-                let name = format!(".L{}", self.object.symbols.len());
-                self.add_symbol(name, Linkage::Local, SymbolKind::Function)
-            };
+        let private = if self.object.os == Os::MacOs {
+            "l_"
+        } else {
+            ".L"
+        };
+        let linkage = self.object.symbols[symbol as usize].linkage;
+        let code_symbol = if self.object.os != Os::Linux || linkage == Linkage::Local {
+            symbol
+        } else {
+            let name = format!("{private}{}", self.object.symbols.len());
+            self.add_symbol(name, Linkage::Local, SymbolKind::Function)
+        };
         let first = self.object.symbols.len() as SymbolId;
         for at in 1..compiled.pieces.len() as u32 {
             if compiled.pieces[at as usize].kind != PieceKind::UnwindIndex {
-                let name = format!(".L{}", first + at);
+                let name = format!("{private}{}", first + at);
                 self.add_symbol(name, Linkage::Local, SymbolKind::Data);
             }
         }

@@ -531,6 +531,7 @@ fn conventions(os: Os, merged: bool) {
         arch: Arch::X64,
         os,
         features: Features(CMPXCHG16B.0 | SSE3.0),
+        shared: false,
     };
     let mut unit = Unit::new(target);
     if merged {
@@ -612,7 +613,7 @@ fn conventions(os: Os, merged: bool) {
         "{os:?}-conventions-{}",
         if merged { "merged" } else { "split" }
     );
-    let output = link_and_run(&name, &unit.finish(), &source);
+    let output = link_and_run(&name, &unit.finish(), false, &source);
     let output = String::from_utf8(output).unwrap();
     let mut wrong = 0;
     for line in output.lines().filter(|it| *it != "done") {

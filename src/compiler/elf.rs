@@ -430,6 +430,7 @@ fn kind_x64(data: &[u8], reloc: &Reloc) -> Option<u64> {
         },
         RelocKind::ThreadOffset32 => 23,
         RelocKind::ThreadGot32 => 22,
+        RelocKind::ThreadGeneral32 => 19,
         _ => return None,
     })
 }
@@ -517,6 +518,7 @@ mod tests {
             (Call32, 4),
             (ThreadOffset32, 23),
             (ThreadGot32, 22),
+            (ThreadGeneral32, 19),
         ] {
             assert_eq!(encode(&[], kind, -4), Some((number, -4)));
         }

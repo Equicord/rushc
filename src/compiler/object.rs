@@ -102,6 +102,7 @@ pub enum RelocKind {
     GotLoad32,
     ThreadOffset32,
     ThreadGot32,
+    ThreadGeneral32,
     Branch26,
     Branch19,
     Branch14,

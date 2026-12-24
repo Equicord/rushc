@@ -2491,6 +2491,7 @@ fn modifier(word: &str) -> Option<RelocKind> {
         "gotpcrel" | "gotpcrel_norelax" => RelocKind::GotLoad32,
         "tpoff" => RelocKind::ThreadOffset32,
         "gottpoff" | "tlvp" => RelocKind::ThreadGot32,
+        "tlsgd" => RelocKind::ThreadGeneral32,
         "imgrel" => RelocKind::Image32,
         "secrel32" => RelocKind::SectionOffset32,
         _ => return None,

@@ -2,6 +2,7 @@ use super::call::{Abi, From, MOST_INLINE, Move};
 use super::emit::*;
 use super::encode::*;
 use crate::compiler::low::*;
+use crate::compiler::object::{Os, RelocKind, SymbolId};
 use crate::compiler::regalloc::Place;
 
 impl Emitter<'_> {
@@ -211,6 +212,64 @@ impl Emitter<'_> {
                 4 => self.store_bits(Type::I32, to, pattern),
                 8 => self.store_bits(Type::I64, to, pattern),
                 _ => self.store_vector(Type::V128, self.first, to),
+            }
+        }
+    }
+
+    pub fn thread_local(&mut self, out: Reg, symbol: SymbolId, import: bool) {
+        let thread = |to: u8, segment: u8, offset: u8| {
+            let rex = 0x48 | to >> 3 << 2;
+            [segment, rex, 0x8b, (to & 7) << 3 | 4, 0x25, offset, 0, 0, 0]
+        };
+        let to = self.target(out, RAX);
+        match self.os {
+            Os::Windows => {
+                if import {
+                    self.fail("Windows cannot import thread locals".to_string());
+                }
+                let index = Spot::symbol(self.helper(Helper::TlsIndex), RelocKind::Relative32, 0);
+                self.s.asm.sized(4, 0x8b, R11, Rm::Mem(index), 0);
+                self.s.asm.bytes.extend_from_slice(&thread(RAX, 0x65, 0x58));
+                let block = Spot {
+                    index: R11,
+                    scale: 8,
+                    ..Spot::at(RAX, 0)
+                };
+                self.s.asm.sized(8, 0x8b, RAX, Rm::Mem(block), 0);
+                let own = Spot {
+                    to: Some((symbol, RelocKind::SectionOffset32)),
+                    ..Spot::at(RAX, 0)
+                };
+                self.lea(to, own);
+                self.settle(out, to);
+            }
+            Os::MacOs => {
+                let descriptor = Spot::symbol(symbol, RelocKind::ThreadGot32, 0);
+                self.s.asm.sized(8, 0x8b, RDI, Rm::Mem(descriptor), 0);
+                self.s.asm.sized(4, 0xff, 2, Rm::Mem(Spot::at(RDI, 0)), 0);
+                self.settle(out, RAX);
+            }
+            Os::Linux if self.target.shared => {
+                self.s.asm.bytes.push(0x66);
+                self.lea(RDI, Spot::symbol(symbol, RelocKind::ThreadGeneral32, 0));
+                self.s.asm.bytes.extend_from_slice(&[0x66, 0x66, 0x48]);
+                let helper = self.helper(Helper::TlsAddress);
+                self.s.asm.call(helper);
+                self.settle(out, RAX);
+            }
+            Os::Linux => {
+                self.s.asm.bytes.extend_from_slice(&thread(to, 0x64, 0));
+                if import {
+                    let offset = Spot::symbol(symbol, RelocKind::ThreadGot32, 0);
+                    self.s.asm.sized(8, 0x03, to, Rm::Mem(offset), 0);
+                } else {
+                    let own = Spot {
+                        to: Some((symbol, RelocKind::ThreadOffset32)),
+                        ..Spot::at(to, 0)
+                    };
+                    self.lea(to, own);
+                }
+                self.settle(out, to);
             }
         }
     }

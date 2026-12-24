@@ -177,8 +177,12 @@ impl Layout {
     }
 }
 
-pub fn calls_helper(function: &Function, inst: &Inst, features: Features) -> bool {
+pub fn calls_helper(function: &Function, inst: &Inst, target: &Target) -> bool {
+    let features = target.features;
     match *inst {
+        Inst::ThreadLocal { .. } => {
+            target.shared && target.os == Os::Linux || target.os == Os::MacOs
+        }
         Inst::CopyMemory { size, .. } | Inst::FillMemory { size, .. } => size > MOST_INLINE,
         Inst::Unary { op, .. } => {
             matches!(
@@ -193,9 +197,8 @@ pub fn calls_helper(function: &Function, inst: &Inst, features: Features) -> boo
 }
 
 pub struct X64Rules<'a> {
-    pub os: Os,
+    pub target: Target,
     pub abi: Abi,
-    pub features: Features,
     pub layouts: &'a [Layout],
     pub places: &'a [ArgPlace],
     pub framed: bool,
@@ -270,7 +273,7 @@ impl Rules for X64Rules<'_> {
                 {
                     let rotate = matches!(op, Binary::RotateLeft | Binary::RotateRight);
                     let wide = function.regs[out as usize].bytes() >= 4;
-                    if self.features.has(BMI2) && wide && !rotate {
+                    if self.target.features.has(BMI2) && wide && !rotate {
                         return Clobbers::default();
                     }
                     hint(right, RCX);
@@ -308,18 +311,18 @@ impl Rules for X64Rules<'_> {
                 data,
                 handler,
             } => {
-                let abi = Abi::of(Convention::C, self.os);
+                let abi = Abi::of(Convention::C, self.target.os);
                 hint(Value::Reg(out), RAX);
                 for (reg, &register) in [body, data, handler]
                     .into_iter()
-                    .zip(abi.param_registers(self.os).0)
+                    .zip(abi.param_registers(self.target.os).0)
                 {
                     hint(Value::Reg(reg), register);
                 }
                 destroyed(abi)
             }
-            _ if calls_helper(function, inst, self.features) => {
-                destroyed(Abi::of(Convention::C, self.os))
+            _ if calls_helper(function, inst, &self.target) => {
+                destroyed(Abi::of(Convention::C, self.target.os))
             }
             _ => Clobbers::default(),
         }
@@ -346,7 +349,7 @@ impl Rules for X64Rules<'_> {
 
     fn choices(&self, ty: Type) -> &[u8] {
         const V: u8 = VECTOR;
-        match (ty.is_int(), self.os) {
+        match (ty.is_int(), self.target.os) {
             (true, _) if self.framed => &[RCX, RDX, 8, 9, 10, RBX, RSI, RDI, 14, 15, 12, 13],
             (true, Os::Windows) => &[RCX, RDX, 8, 9, 10, RBX, RSI, RDI, 14, 15, 12, 13, RBP],
             (true, _) => &[RCX, RSI, RDI, RDX, 8, 9, 10, RBX, 14, 15, 12, 13, RBP],

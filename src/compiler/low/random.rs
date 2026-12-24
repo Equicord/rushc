@@ -1,4 +1,4 @@
-use super::interpret::{Program, mask};
+use super::interpret::{EXTERNALS, Program, mask};
 use super::*;
 
 pub const BLOB_SIZE: u32 = 4096;
@@ -53,7 +53,7 @@ struct Builder<'a> {
     callees: &'a [Signature],
     quiet: &'a [bool],
     first_callee: usize,
-    data: SymbolId,
+    threads: &'a [bool],
     in_loop: bool,
     pad: Option<PadId>,
 }
@@ -205,6 +205,7 @@ pub fn program(random: &mut Random, options: Options) -> Program {
         let size = 16 + random.below(300);
         let data = (0..size).map(|_| random.next() as u8).collect();
         program.data.push(data);
+        program.threads.push(random.chance(40));
     }
     for at in 0..count {
         let mut builder = Builder {
@@ -232,7 +233,7 @@ pub fn program(random: &mut Random, options: Options) -> Program {
             callees: &signatures[at + 1..],
             quiet: &quiet[at..],
             first_callee: at + 1,
-            data: program.data.len() as SymbolId,
+            threads: &program.threads,
             in_loop: false,
             pad: None,
             random,
@@ -345,6 +346,7 @@ impl Builder<'_> {
                 else {
                     continue;
                 };
+                let base = self.reach(base);
                 let [to, from] =
                     [(Base::Reg(blob), offset), (base, 0)].map(|(base, offset)| Addr {
                         base,
@@ -482,6 +484,31 @@ impl Builder<'_> {
         out
     }
 
+    fn reach(&mut self, base: Base) -> Base {
+        let Base::Symbol(symbol) = base else {
+            return base;
+        };
+        let functions = (self.first_callee + self.callees.len()) as SymbolId;
+        let own = functions + self.threads.len() as SymbolId;
+        if self.threads[(symbol - functions) as usize] {
+            let out = self.reg(Type::I64);
+            let import = self.options.os != Os::Windows && self.random.chance(30);
+            self.push(Inst::ThreadLocal {
+                out,
+                symbol,
+                import,
+            });
+            Base::Reg(out)
+        } else if self.random.chance(20) {
+            let out = self.reg(Type::I64);
+            let symbol = own + EXTERNALS as SymbolId + symbol;
+            self.push(Inst::Import { out, symbol });
+            Base::Reg(out)
+        } else {
+            base
+        }
+    }
+
     fn address(&mut self, bytes: u32, depth: u32) -> Addr {
         let at = loop {
             let at = self.random.below(self.regions.len() as u32) as usize;
@@ -489,7 +516,8 @@ impl Builder<'_> {
                 break at;
             }
         };
-        let Region { mut base, size } = self.regions[at];
+        let Region { base, size } = self.regions[at];
+        let mut base = self.reach(base);
         let mut left = size - bytes;
         let mut index = None;
         if depth < 4 && left > 0 && self.random.chance(35) {
@@ -1086,9 +1114,9 @@ impl Builder<'_> {
         let second =
             (first + 1 + self.random.below(distinct.len() as u32 - 1) as usize) % distinct.len();
         let [to, from] = [first, second].map(|it| {
-            let region = &self.regions[distinct[it]];
+            let region = self.regions[distinct[it]];
             Addr {
-                base: region.base,
+                base: self.reach(region.base),
                 index: None,
                 offset: self.random.below(region.size - size + 1) as i32,
             }
@@ -1191,7 +1219,10 @@ impl Builder<'_> {
             .map(|it| Value::Reg(self.reg(it.ty)))
             .collect();
         let symbol = (self.first_callee + at) as SymbolId;
-        let callee = if self.random.chance(30) {
+        let callee = if self.random.chance(10) {
+            let own = self.first_callee + self.callees.len() + self.threads.len();
+            Callee::Import((own + EXTERNALS) as SymbolId + symbol)
+        } else if self.random.chance(30) {
             let out = self.reg(Type::I64);
             self.push(Inst::Address {
                 out,
@@ -1242,7 +1273,8 @@ impl Builder<'_> {
     }
 
     fn throw_or_catch(&mut self) {
-        let throw = (self.first_callee + self.callees.len()) as SymbolId + self.data;
+        let own = self.first_callee + self.callees.len() + self.threads.len();
+        let throw = own as SymbolId;
         if self.first_callee == 1 && self.pad.is_none() {
             let mut address = |base| {
                 let out = self.reg(Type::I64);

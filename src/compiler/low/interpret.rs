@@ -3,12 +3,21 @@ use super::*;
 pub type Bits = [u64; 8];
 
 pub const BLOB: usize = 0x1000;
+pub const EXTERNALS: usize = 2;
 const FUNCTIONS: u64 = 1 << 40;
 
 #[derive(Debug, Default)]
 pub struct Program {
     pub functions: Vec<Function>,
     pub data: Vec<Vec<u8>>,
+    pub threads: Vec<bool>,
+}
+
+impl Program {
+    pub fn imported(&self, symbol: SymbolId) -> Option<SymbolId> {
+        let own = self.functions.len() + self.data.len() + EXTERNALS;
+        symbol.checked_sub(own as SymbolId)
+    }
 }
 
 pub struct Machine<'a> {
@@ -289,6 +298,7 @@ impl<'a> Machine<'a> {
     }
 
     fn symbol(&self, symbol: SymbolId) -> u64 {
+        let symbol = self.program.imported(symbol).unwrap_or(symbol);
         match (symbol as usize).checked_sub(self.program.functions.len()) {
             Some(data) if data < self.data.len() => self.data[data],
             _ => FUNCTIONS + symbol as u64,
@@ -415,6 +425,9 @@ impl<'a> Machine<'a> {
             Inst::Position(_) | Inst::Fence { .. } => {}
             Inst::Copy { out, value } => regs[out as usize] = all(value),
             Inst::Address { out, ref addr } => regs[out as usize] = one(locate(self, addr)),
+            Inst::Import { out, symbol } | Inst::ThreadLocal { out, symbol, .. } => {
+                regs[out as usize] = one(self.symbol(symbol));
+            }
             Inst::Load { out, ref addr, .. } | Inst::AtomicLoad { out, ref addr, .. } => {
                 regs[out as usize] = self.read(locate(self, addr), ty(out).bytes());
             }
@@ -622,7 +635,7 @@ impl<'a> Machine<'a> {
                 let id = match callee {
                     Callee::Symbol(symbol) => symbol as u64,
                     Callee::Reg(callee) => reg(callee) - FUNCTIONS,
-                    Callee::Import(_) => panic!("imports cannot be interpreted"),
+                    Callee::Import(symbol) => self.program.imported(symbol).unwrap() as u64,
                 };
                 let args: Vec<Bits> = function.values[args.range()]
                     .iter()

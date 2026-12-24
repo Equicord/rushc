@@ -367,6 +367,7 @@ fn relative(kind: RelocKind) -> bool {
             | RelocKind::Call32
             | RelocKind::GotLoad32
             | RelocKind::ThreadGot32
+            | RelocKind::ThreadGeneral32
     )
 }
 

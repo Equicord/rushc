@@ -83,6 +83,7 @@ pub struct Aligned {
 
 pub struct Emitter<'a> {
     pub function: &'a Function,
+    pub target: low::Target,
     pub os: Os,
     pub features: Features,
     pub avx: bool,
@@ -110,6 +111,10 @@ pub fn compile(
     let signature = &function.signatures[function.signature as usize];
     let mut abi = Abi::of(signature.convention, target.os);
     let features = features::expand(Features(function.features.0 | target.features.0));
+    let target = low::Target {
+        features,
+        ..*target
+    };
     let windows = target.os == Os::Windows;
     if windows && !function.pads.is_empty() {
         abi.saved |= Abi::of(Convention::C, target.os).saved;
@@ -134,6 +139,7 @@ pub fn compile(
         .map(|at| function.params[at]);
     let mut emitter = Emitter {
         function,
+        target,
         os: target.os,
         features,
         avx: features.has(AVX),
@@ -161,9 +167,8 @@ pub fn compile(
         ..
     } = &mut *emitter.s;
     let rules = X64Rules {
-        os: target.os,
+        target,
         abi,
-        features,
         layouts,
         places,
         framed: windows && handled,
@@ -355,7 +360,7 @@ impl Emitter<'_> {
                     Inst::Call { signature, .. } => Some(self.s.layouts[signature as usize].stack),
                     Inst::Asm(id) => (!function.asms[id as usize].options.no_stack).then_some(0),
                     _ if self.s.selection.skip[at] => None,
-                    _ => super::call::calls_helper(function, inst, self.features)
+                    _ => super::call::calls_helper(function, inst, &self.target)
                         .then_some(if self.os == Os::Windows { 32 } else { 0 }),
                 };
                 if let Some(area) = area {
@@ -633,6 +638,11 @@ impl Emitter<'_> {
                 self.s.asm.sized(8, 0x8b, to, from, 0);
                 self.settle(out, to);
             }
+            Inst::ThreadLocal {
+                out,
+                symbol,
+                import,
+            } => self.thread_local(out, symbol, import),
             Inst::Load { out, ref addr, .. } => self.load(out, addr),
             Inst::Store {
                 ty,
@@ -1115,6 +1125,7 @@ mod tests {
                 arch: Arch::X64,
                 os,
                 features: enabled,
+                shared: level == "v4",
             };
             let options = Options {
                 os,
@@ -1141,6 +1152,7 @@ mod tests {
             arch: Arch::X64,
             os: Os::Windows,
             features: CMPXCHG16B,
+            shared: false,
         };
         for (size, floats) in [(10, false), (100, false), (1000, false), (100, true)] {
             let mut random = Random(7);
@@ -1214,12 +1226,19 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn macos_links() {
+        fuzz(Os::MacOs, "unwinding");
+    }
+
+    #[test]
+    #[ignore]
     fn terminating() {
         for (os, nested) in [(Os::Windows, " -1073740791"), (Os::Linux, "1 stop 7")] {
             let target = low::Target {
                 arch: Arch::X64,
                 os,
                 features: Features::default(),
+                shared: false,
             };
             let name = format!("{os:?}-terminating");
             let mut scratch = Scratch::default();

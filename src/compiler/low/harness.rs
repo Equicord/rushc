@@ -1,7 +1,7 @@
-use super::interpret::Machine;
+use super::interpret::{EXTERNALS, Machine};
 use super::random::{BLOB_SIZE, Options, Random, program};
 use super::*;
-use crate::compiler::object::tests::{run, save};
+use crate::compiler::object::tests::{llvm_tool, run, save};
 use crate::compiler::object::{Linkage, Object, RelocKind, SectionKind, SymbolKind};
 use crate::compiler::unit::Unit;
 use std::path::Path;
@@ -11,7 +11,7 @@ pub type Compile<'a> = &'a mut dyn FnMut(&Function) -> Result<Compiled, String>;
 
 const RECORD: usize = BLOB_SIZE as usize + 8;
 
-pub fn link_and_run(name: &str, object: &Object, driver: &str) -> Vec<u8> {
+pub fn link_and_run(name: &str, object: &Object, shared: bool, driver: &str) -> Vec<u8> {
     let path = save(&format!("{name}.o"), object);
     let folder = path.parent().unwrap();
     let source = path.with_extension("rs");
@@ -35,8 +35,16 @@ pub fn link_and_run(name: &str, object: &Object, driver: &str) -> Vec<u8> {
             );
         }
     } else {
+        let (first, link) = if shared {
+            (
+                format!("gcc -shared -Wl,-z,defs -nostdlib -o lib{name}.so {name}.o -lc -lm"),
+                format!("-Clink-arg=lib{name}.so -Clink-arg=-Wl,-rpath,."),
+            )
+        } else {
+            ("true".to_string(), format!("-Clink-arg={name}.o"))
+        };
         let script = format!(
-            "cd {} && RUSTC_BOOTSTRAP=1 rustc -O -Adead_code --crate-name driver -o {name}.elf {name}.rs -Clink-arg={name}.o && ./{name}.elf {name}.out",
+            "cd {} && {first} && RUSTC_BOOTSTRAP=1 rustc -O -Adead_code --crate-name driver -o {name}.elf {name}.rs {link} && ./{name}.elf {name}.out",
             mounted(folder)
         );
         let distribution = std::env::var("RUSHC_WSL").unwrap();
@@ -53,6 +61,27 @@ pub fn link_and_run(name: &str, object: &Object, driver: &str) -> Vec<u8> {
         }
     }
     std::fs::read(output).unwrap()
+}
+
+fn link_macos(name: &str, object: &Object) {
+    let path = save(&format!("{name}.o"), object);
+    let library = path.with_extension("tbd");
+    let symbols = "_memcpy, _memset, _memmove, _floor, _floorf, _ceil, _ceilf, _trunc, _truncf, \
+                   _rint, _rintf, _fma, _fmaf, _fmod, _fmodf, __Unwind_Resume, \
+                   _rust_eh_personality, _rushc_throw, _rushc_caught, __tlv_bootstrap, \
+                   dyld_stub_binder";
+    let stub = format!(
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos ]\n\
+         install-name: '/usr/lib/libSystem.B.dylib'\n\
+         exports:\n  - targets: [ x86_64-macos ]\n    symbols: [ {symbols} ]\n...\n"
+    );
+    std::fs::write(&library, stub).unwrap();
+    run(llvm_tool("gcc-ld/ld64.lld.exe")
+        .args(["-dylib", "-arch", "x86_64", "-fatal_warnings"])
+        .args(["-platform_version", "macos", "10.12", "10.12", "-o"])
+        .arg(path.with_extension("dylib"))
+        .arg(&path)
+        .arg(&library));
 }
 
 fn mounted(path: &Path) -> String {
@@ -72,8 +101,15 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
     let mut table = Vec::new();
     let mut contents = Vec::new();
     let mut programs = Vec::new();
-    let externals = ["rushc_throw", "rushc_caught"]
+    let externals: [SymbolId; EXTERNALS] = ["rushc_throw", "rushc_caught"]
         .map(|name| unit.symbol(name, Linkage::Global, SymbolKind::Function));
+    let shared = target.shared && target.os == Os::Linux && !options.unwinding;
+    let pointer = |at, to| Reference {
+        at,
+        kind: RelocKind::Absolute64,
+        to: Referent::Symbol(to),
+        addend: 0,
+    };
     let read = |name| std::env::var(name).ok().and_then(|it| it.parse().ok());
     let count = read("RUSHC_COUNT").unwrap_or(count);
     let mut seed = read("RUSHC_SEED").unwrap_or(0);
@@ -93,17 +129,23 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
         machine.call(0, &[[interpret::BLOB as u64, 0, 0, 0, 0, 0, 0, 0]]);
         let expected = machine.memory[interpret::BLOB..][..BLOB_SIZE as usize].to_vec();
 
-        let mut first = None;
-        for at in 0..program.functions.len() + program.data.len() {
-            let kind = if at < program.functions.len() {
-                SymbolKind::Function
-            } else {
-                SymbolKind::Data
-            };
-            let id = unit.symbol(&format!("case{seed}_{at}"), Linkage::Global, kind);
-            first.get_or_insert(id);
-        }
-        let first = first.unwrap();
+        let own = program.functions.len() + program.data.len();
+        let linkage = if shared {
+            Linkage::Hidden
+        } else {
+            Linkage::Global
+        };
+        let symbols: Vec<SymbolId> = (0..own)
+            .map(|at| {
+                let kind = match at.checked_sub(program.functions.len()) {
+                    None => SymbolKind::Function,
+                    Some(at) if program.threads[at] => SymbolKind::Thread,
+                    Some(_) => SymbolKind::Data,
+                };
+                unit.symbol(&format!("case{seed}_{at}"), linkage, kind)
+            })
+            .collect();
+        let mut imports = vec![None; own];
         for (at, function) in program.functions.iter().enumerate() {
             insts += function.insts.len();
             let mut compiled = match compile(function) {
@@ -111,26 +153,40 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
                 Err(error) => panic!("{name} {seed}: {error}\n{function}"),
             };
             for reference in compiled.pieces.iter_mut().flat_map(|it| &mut it.references) {
-                if let Referent::Symbol(symbol) = &mut reference.to {
-                    let own = program.functions.len() + program.data.len();
-                    *symbol = match (*symbol as usize).checked_sub(own) {
-                        Some(at) => externals[at],
-                        None => *symbol + first,
-                    };
-                }
+                let Referent::Symbol(symbol) = &mut reference.to else {
+                    continue;
+                };
+                *symbol = if let Some(at) = program.imported(*symbol) {
+                    let to = symbols[at as usize];
+                    if target.os == Os::Windows {
+                        *imports[at as usize].get_or_insert_with(|| {
+                            let name = format!("__imp_case{seed}_{at}");
+                            let id = unit.symbol(&name, Linkage::Global, SymbolKind::Data);
+                            let pointer = [pointer(0, to)];
+                            unit.data(id, SectionKind::ReadOnly, 8, vec![0; 8], &pointer, None);
+                            id
+                        })
+                    } else {
+                        to
+                    }
+                } else if let Some(at) = (*symbol as usize).checked_sub(own) {
+                    externals[at]
+                } else {
+                    symbols[*symbol as usize]
+                };
             }
-            unit.function(first + at as u32, compiled, None);
+            unit.function(symbols[at], compiled, None);
         }
         for (at, data) in program.data.iter().enumerate() {
-            let symbol = first + (program.functions.len() + at) as u32;
-            unit.data(symbol, SectionKind::Data, 1, data.clone(), &[], None);
+            let symbol = symbols[program.functions.len() + at];
+            let kind = if program.threads[at] {
+                SectionKind::ThreadData
+            } else {
+                SectionKind::Data
+            };
+            unit.data(symbol, kind, 1, data.clone(), &[], None);
         }
-        table.push(Reference {
-            at: table.len() as u32 * 8,
-            kind: RelocKind::Absolute64,
-            to: Referent::Symbol(first),
-            addend: 0,
-        });
+        table.push(pointer(table.len() as u32 * 8, symbols[0]));
         contents.extend_from_slice(&blob);
         programs.push((seed, program, expected));
     }
@@ -140,7 +196,13 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
     let size = programs.len() as u64;
     let bytes = size.to_le_bytes().to_vec();
     unit.data(total, SectionKind::ReadOnly, 8, bytes, &[], None);
-    let output = link_and_run(name, &unit.finish(), include_str!("driver.txt"));
+    let object = unit.finish();
+    if target.os == Os::MacOs {
+        link_macos(name, &object);
+        println!("{name}: {count} programs, {insts} instructions linked");
+        return;
+    }
+    let output = link_and_run(name, &object, shared, include_str!("driver.txt"));
 
     let mut wrong = Vec::new();
     for (at, (seed, program, expected)) in programs.iter().enumerate() {
@@ -270,6 +332,6 @@ pub fn terminate(name: &str, target: &Target, compile: Compile) -> String {
         unit.symbol(name, Linkage::Global, SymbolKind::Function);
     }
     unit.function(0, compile(&function).unwrap(), None);
-    let output = link_and_run(name, &unit.finish(), include_str!("terminate.txt"));
+    let output = link_and_run(name, &unit.finish(), false, include_str!("terminate.txt"));
     String::from_utf8(output).unwrap()
 }

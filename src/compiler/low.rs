@@ -22,6 +22,7 @@ pub struct Target {
     pub arch: Arch,
     pub os: Os,
     pub features: Features,
+    pub shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
