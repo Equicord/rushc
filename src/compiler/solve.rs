@@ -1,5 +1,5 @@
 use super::ast::ItemKind;
-use super::collect::{Param, ParamKind, Predicate, Types, int_named};
+use super::collect::{Param, ParamKind, Predicate, Types};
 use super::hir::Span;
 use super::infer::Table;
 use super::resolve::{CrateId, ItemId, Session};
@@ -38,7 +38,10 @@ lang! {
     metadata_type "metadata_type" dyn_metadata "dyn_metadata" fn_once "fn_once" fn_mut "fn_mut"
     fn_ "fn" fn_once_output "fn_once_output" future "future_trait"
     coroutine_yield "coroutine_yield" phantom_data "phantom_data" unpin "unpin"
-    manually_drop "manually_drop"
+    manually_drop "manually_drop" owned_box "owned_box" deref "deref" deref_target "deref_target"
+    deref_mut "deref_mut" deref_pure "deref_pure" coerce_unsized "coerce_unsized" from "From"
+    into_future "into_future" future_output "future_output" va_list "va_list" cstr "CStr"
+    unsafe_cell "unsafe_cell" receiver "receiver" receiver_target "receiver_target" drop "drop"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -446,6 +449,7 @@ impl<'s> Solver<'s> {
         while let Some(next) = list.pop() {
             if !replace(&mut visible[next as usize], true) {
                 list.extend(crates[next as usize].externs.values());
+                list.extend(&crates[next as usize].loaded);
             }
         }
         if visible != self.visible {
@@ -1506,6 +1510,15 @@ impl<'s> Solver<'s> {
     }
 
     fn builtin(&mut self, env: EnvId, id: ItemId, args: Args, self_ty: Ty) -> Builtin {
+        if let ItemKind::TraitAlias(..) = self.types.kind(id) {
+            let goals = self.goals(id);
+            let goals = goals.iter().map(|goal| subst(*goal, &args));
+            return Builtin::Goals(
+                goals
+                    .filter(|goal| *goal != Goal::Trait(id, args))
+                    .collect(),
+            );
+        }
         let lang = &self.lang;
         if id == lang.sized || id == lang.meta_sized {
             return self.sized(id, self_ty);
@@ -1870,11 +1883,7 @@ impl<'s> Solver<'s> {
                     return Some(self.rigid(assoc, args));
                 }
                 TyKind::Adt(item, _) if matches!(self.types.kind(*item), ItemKind::Enum(..)) => {
-                    let words = self.types.attribute_words(*item, "repr");
-                    words
-                        .into_iter()
-                        .find_map(int_named)
-                        .map_or(Ty::ISIZE(), Ty::int)
+                    self.types.discriminant(*item)
                 }
                 _ => Ty::U8(),
             };

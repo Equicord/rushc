@@ -497,6 +497,10 @@ impl Ty {
         &self.0.kind
     }
 
+    pub fn float(float: Float) -> Ty {
+        Ty::new(TyKind::Float(float))
+    }
+
     pub fn int(int: Int) -> Ty {
         Ty::new(TyKind::Int(int))
     }

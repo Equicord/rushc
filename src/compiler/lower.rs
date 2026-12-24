@@ -653,6 +653,7 @@ impl<'a> Lower<'a> {
         let mut module = self.module;
         if !global && !is_root {
             let key = self.session.key(first);
+            let mut found_in = None;
             for rib in self.ribs.iter().rev() {
                 match *rib {
                     Rib::Local(name, local) if first_space == Space::Values => {
@@ -670,8 +671,8 @@ impl<'a> Lower<'a> {
                     Rib::Module(block) => {
                         let names_here = &self.session.modules[block as usize].names;
                         if names_here.contains_key(&(first_space, key)) {
-                            let (res, used) = self.session.partial(block, false, names, space)?;
-                            return Ok((Target::Def(res), used));
+                            found_in = Some(block);
+                            break;
                         }
                     }
                     Rib::Param(name, index, param_space)
@@ -684,7 +685,7 @@ impl<'a> Lower<'a> {
                     _ => {}
                 }
             }
-            module = self.base;
+            module = found_in.unwrap_or(self.base);
         }
         let found = match self.session.partial(module, global, names, space) {
             Ok((Res::Module(id), _)) if self.session.modules[id as usize].item.is_none() => {
@@ -1425,7 +1426,40 @@ impl<'a> Lower<'a> {
             }
             ast::ExprKind::Cast(value, ty) => ExprKind::Cast(self.expr(value), self.ty(ty)),
             ast::ExprKind::Call(callee, args) => {
-                ExprKind::Call(self.expr(callee), self.exprs(args))
+                let callee = self.expr(callee);
+                let args = self.exprs(args);
+                let mut places = Vec::new();
+                if let ExprKind::Path(path) = &self.tree.exprs[callee as usize].kind
+                    && let Target::Def(Res::Item(item)) = path.target
+                    && path.qself.is_none()
+                    && path.segments.last().unwrap().args.is_none()
+                {
+                    let data = &self.session.items[item as usize];
+                    let tokens = &self.session.buffers[data.buffer as usize];
+                    let text = |at: u32| self.session.interner.text(tokens[at as usize].symbol);
+                    if let Some(meta) = data
+                        .metas
+                        .iter()
+                        .find(|meta| text(meta.start) == "rustc_legacy_const_generics")
+                    {
+                        places.extend(
+                            (meta.start..meta.end).filter_map(|at| text(at).parse::<usize>().ok()),
+                        );
+                    }
+                }
+                let (consts, args): (Vec<_>, Vec<_>) = args
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(index, _)| places.contains(index));
+                if !consts.is_empty()
+                    && let ExprKind::Path(path) = &mut self.tree.exprs[callee as usize].kind
+                {
+                    path.segments.last_mut().unwrap().args = Some(Box::new(Args {
+                        args: consts.into_iter().map(|(_, arg)| Arg::Const(arg)).collect(),
+                        ..Args::default()
+                    }));
+                }
+                ExprKind::Call(callee, args.into_iter().map(|(_, arg)| arg).collect())
             }
             ast::ExprKind::MethodCall(receiver, segment, args) => {
                 ExprKind::Method(self.expr(receiver), self.segment(segment), self.exprs(args))

@@ -27,6 +27,7 @@ pub struct Table {
     consts: Vec<Option<Const>>,
     log: Vec<Undo>,
     open: u32,
+    pub binds: u32,
     pub guessed: u32,
 }
 
@@ -76,7 +77,21 @@ impl Table {
         self.consts.truncate(snapshot.consts);
     }
 
+    pub fn fudge<T: Fold>(&mut self, snapshot: Snapshot, value: T, keep: bool) -> T {
+        let value = value.fold(&mut Resolve { table: self, keep });
+        self.rollback(snapshot);
+        value.fold(&mut Fudge {
+            table: self,
+            snapshot,
+            types: Map::default(),
+            ints: Map::default(),
+            floats: Map::default(),
+            consts: Map::default(),
+        })
+    }
+
     fn note(&mut self, undo: Undo) {
+        self.binds = self.binds.wrapping_add(1);
         if self.open > 0 {
             self.log.push(undo);
         }
@@ -153,7 +168,10 @@ impl Table {
         if !value.all_flags().has(Flags::INFER) {
             return value;
         }
-        value.fold(&mut Resolve { table: self })
+        value.fold(&mut Resolve {
+            table: self,
+            keep: false,
+        })
     }
 
     fn occurs(&self, var: Ty, ty: Ty) -> bool {
@@ -307,8 +325,59 @@ impl Table {
     }
 }
 
+struct Fudge<'a> {
+    table: &'a mut Table,
+    snapshot: Snapshot,
+    types: Map<u32, Ty>,
+    ints: Map<u32, Ty>,
+    floats: Map<u32, Ty>,
+    consts: Map<u32, Const>,
+}
+
+impl Folder for Fudge<'_> {
+    fn ty(&mut self, ty: Ty) -> Ty {
+        if !ty.has(Flags::INFER) {
+            return ty;
+        }
+        match ty.infer() {
+            Some(Infer::Ty(var)) if var as usize >= self.snapshot.types => {
+                let table = &mut *self.table;
+                *self
+                    .types
+                    .entry(var)
+                    .or_insert_with(|| table.var(Span::default()))
+            }
+            Some(Infer::Int(var)) if var as usize >= self.snapshot.ints => {
+                let table = &mut *self.table;
+                *self.ints.entry(var).or_insert_with(|| table.int())
+            }
+            Some(Infer::Float(var)) if var as usize >= self.snapshot.floats => {
+                let table = &mut *self.table;
+                *self.floats.entry(var).or_insert_with(|| table.float())
+            }
+            Some(_) => ty,
+            None => ty.fold_parts(self),
+        }
+    }
+
+    fn konst(&mut self, value: Const) -> Const {
+        if !value.has(Flags::INFER) {
+            return value;
+        }
+        match value.kind() {
+            ConstKind::Infer(var) if *var as usize >= self.snapshot.consts => {
+                let table = &mut *self.table;
+                *self.consts.entry(*var).or_insert_with(|| table.konst())
+            }
+            ConstKind::Infer(_) => value,
+            _ => value.fold_parts(self),
+        }
+    }
+}
+
 struct Resolve<'a> {
     table: &'a Table,
+    keep: bool,
 }
 
 impl Folder for Resolve<'_> {
@@ -318,7 +387,7 @@ impl Folder for Resolve<'_> {
         }
         let found = self.table.shallow(ty);
         if found.infer().is_some() {
-            found
+            if self.keep { ty } else { found }
         } else if found.has(Flags::INFER) {
             found.fold_parts(self)
         } else {

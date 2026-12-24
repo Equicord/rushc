@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
 mod ast;
+mod capture;
+mod check;
+mod coerce;
 mod coff;
 mod collect;
 mod command;
@@ -13,8 +16,10 @@ mod lexer;
 mod lower;
 mod macho;
 mod macros;
+mod method;
 mod object;
 mod parser;
+mod pattern;
 mod resolve;
 mod solve;
 mod token;

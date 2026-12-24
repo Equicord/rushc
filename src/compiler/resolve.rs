@@ -91,9 +91,11 @@ pub struct Crate {
     pub root: ModuleId,
     pub externs: HashMap<Symbol, CrateId>,
     outside_prelude: HashMap<Symbol, CrateId>,
+    pub loaded: Vec<CrateId>,
     env: HashMap<String, String>,
     cfg: Cfg,
     recursion_limit: u32,
+    pub features: HashSet<Symbol>,
     prelude: Option<ModuleId>,
     macro_prelude: HashMap<Symbol, MacroId>,
 }
@@ -375,6 +377,14 @@ impl Session {
         self.crates[krate as usize].edition
     }
 
+    pub fn edition_at(&self, mark: u32, krate: CrateId) -> u16 {
+        let krate = match mark {
+            0 => krate,
+            _ => self.expansions[self.marks.parents[mark as usize - 1].1 as usize].krate,
+        };
+        self.crates[krate as usize].edition
+    }
+
     pub fn builtin_name(&self, id: MacroId) -> Option<Symbol> {
         self.macros[id as usize].builtin
     }
@@ -518,10 +528,12 @@ impl Session {
             root: module,
             externs: in_prelude,
             outside_prelude,
+            loaded: Vec::new(),
             env: options.env.clone(),
             cfg,
             recursion_limit: 128,
             prelude: None,
+            features: HashSet::new(),
             macro_prelude: HashMap::new(),
         });
         let root = options.root.as_path();
@@ -553,6 +565,13 @@ impl Session {
         if let Some(limit) = limit {
             self.crates[krate as usize].recursion_limit = limit;
         }
+        let enabled: Vec<Symbol> = metas
+            .iter()
+            .map(|meta| &tokens[meta.start as usize..meta.end as usize])
+            .filter(|meta| self.interner.text(meta[0].symbol) == "feature")
+            .flat_map(|meta| meta[1..].iter().map(|token| token.symbol))
+            .collect();
+        self.crates[krate as usize].features.extend(enabled);
         let implied: &[Symbol] = if has(word::NO_CORE) {
             &[]
         } else if has(word::NO_STD) {
@@ -1057,6 +1076,7 @@ impl Session {
                         self.problem(at, message);
                         continue;
                     };
+                    self.crates[krate as usize].loaded.push(found);
                     let root = self.crates[found as usize].root;
                     if meta(word::MACRO_USE).is_some() {
                         self.use_macros(krate, found);
@@ -2340,12 +2360,14 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check::{Index, check_body, check_signature};
     use super::super::solve::{Solver, check_impls};
+    use super::super::ty::Flags;
     use super::*;
     use crate::compiler::collect::Types;
     use crate::compiler::hir;
     use std::process::Command;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn rustc(args: &[&str]) -> String {
         let output = Command::new("rustc").args(args).output().unwrap();
@@ -2734,6 +2756,8 @@ mod tests {
             println!("{total} items from rustc, {wrong} differences");
             let start = Instant::now();
             let (mut index, mut bodies, mut exprs) = (0, 0, 0);
+            let checked = std::env::var("RUSHC_CHECK").ok();
+            let mut kept = Vec::new();
             let folder = std::env::var_os("RUSHC_PATHS").map(PathBuf::from);
             let mut lists: HashMap<CrateId, String> = HashMap::new();
             while index < session.items.len() {
@@ -2769,6 +2793,9 @@ mod tests {
                     if listed {
                         let text = list_paths(&session, &body.tree, &Default::default(), &[]);
                         *lists.entry(krate).or_default() += &text;
+                    }
+                    if checked.is_some() {
+                        kept.push((index as ItemId, body));
                     }
                 }
                 index += 1;
@@ -2809,12 +2836,103 @@ mod tests {
                 println!("impls listed in {:?}", start.elapsed());
                 check_impls(&mut solver);
             }
+            if let Some(checked) = &checked {
+                let limit = std::env::var("RUSHC_LIMIT").map_or(usize::MAX, |n| n.parse().unwrap());
+                let start = Instant::now();
+                let mut solver = Solver::new(&mut session);
+                solver.index();
+                let mut index = Index::new(&mut solver);
+                println!("methods listed in {:?}", start.elapsed());
+                let mut last = CrateId::MAX;
+                let (mut done, mut broken, mut skipped) = (0, 0, 0);
+                let mut slow: Vec<(Duration, ItemId)> = Vec::new();
+                let mut tally: [(usize, Vec<String>); 4] = Default::default();
+                for (item, body) in &kept {
+                    let krate = solver.types.crate_of(*item);
+                    let name = solver.types.session.crates[krate as usize].name;
+                    let name = solver.types.session.interner.text(name);
+                    if (checked != "1" && !checked.split(',').any(|wanted| wanted == name))
+                        || done >= limit
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    if krate != last {
+                        solver.enter_crate(krate);
+                        last = krate;
+                    }
+                    let before = solver.types.session.problems.len();
+                    let begun = Instant::now();
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        check_body(&mut solver, &mut index, *item, body)
+                    });
+                    match std::panic::catch_unwind(run) {
+                        Err(_) => println!("  panicked in {}", solver.types.item_place(*item)),
+                        Ok(typed) => {
+                            for (ty, expr) in typed.exprs.iter().zip(&body.tree.exprs) {
+                                let kind = match ty {
+                                    None => 0,
+                                    Some(ty) if ty.has(Flags::ERROR) => 1,
+                                    Some(ty) if ty.has(Flags::INFER) => 2,
+                                    _ => 3,
+                                };
+                                tally[kind].0 += 1;
+                                if kind < 3 && tally[kind].1.len() < 12 {
+                                    let place = solver.types.session.location(expr.span.at);
+                                    let mut text = format!("{:?}", expr.kind);
+                                    text.truncate(60);
+                                    tally[kind].1.push(format!("{place}: {text}"));
+                                }
+                            }
+                        }
+                    }
+                    slow.push((begun.elapsed(), *item));
+                    done += 1;
+                    broken += usize::from(solver.types.session.problems.len() > before);
+                }
+                println!(
+                    "checked {done} bodies in {:?}, {broken} with problems, {skipped} skipped",
+                    start.elapsed()
+                );
+                for (name, (count, list)) in ["untyped", "error", "unresolved", "typed"]
+                    .iter()
+                    .zip(&tally)
+                {
+                    println!("{name}: {count} expressions");
+                    for line in list {
+                        println!("      {line}");
+                    }
+                }
+                slow.sort();
+                for (time, item) in slow.iter().rev().take(5) {
+                    println!("  {time:?} {}", solver.types.item_place(*item));
+                }
+                let start = Instant::now();
+                let mut last = CrateId::MAX;
+                let mut done = 0;
+                for item in 0..solver.types.session.items.len() as ItemId {
+                    let krate = solver.types.crate_of(item);
+                    let name = solver.types.session.crates[krate as usize].name;
+                    let name = solver.types.session.interner.text(name);
+                    if checked != "1" && !checked.split(',').any(|wanted| wanted == name) {
+                        continue;
+                    }
+                    if krate != last {
+                        solver.enter_crate(krate);
+                        last = krate;
+                    }
+                    done += usize::from(check_signature(&mut solver, &mut index, item).is_some());
+                }
+                println!("checked constants of {done} items in {:?}", start.elapsed());
+            }
             let mut kinds: HashMap<String, (usize, u32)> = HashMap::new();
             for problem in &session.problems {
-                kinds
-                    .entry(problem.message.clone())
-                    .or_insert((0, problem.at))
-                    .0 += 1;
+                let shape = problem.message.split('`').step_by(2).collect::<Vec<_>>();
+                let shape = match checked {
+                    Some(_) => shape.join("_"),
+                    None => problem.message.clone(),
+                };
+                kinds.entry(shape).or_insert((0, problem.at)).0 += 1;
             }
             println!(
                 "{bodies} bodies, {exprs} expressions, {} assembly blocks in {:?}, {} problems",
@@ -2826,6 +2944,22 @@ mod tests {
             kinds.sort_by_key(|kind| std::cmp::Reverse(kind.1.0));
             for (message, (count, at)) in kinds.iter().take(60) {
                 println!("  {count} {}: {message}", session.location(*at));
+                if checked.is_some() {
+                    let same = |problem: &&Problem| {
+                        problem
+                            .message
+                            .split('`')
+                            .step_by(2)
+                            .collect::<Vec<_>>()
+                            .join("_")
+                            == *message
+                    };
+                    let list: Vec<_> = session.problems.iter().filter(same).collect();
+                    for problem in list.iter().step_by(list.len().div_ceil(5)) {
+                        let text: String = problem.message.chars().take(300).collect();
+                        println!("      {}: {text}", session.location(problem.at));
+                    }
+                }
             }
         });
     }

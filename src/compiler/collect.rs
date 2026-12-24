@@ -127,6 +127,8 @@ pub struct Lowering<'a, 's, 't> {
     seen: Vec<(Region, u32)>,
     object: Option<(Region, u32)>,
     holes: Option<&'a mut dyn Holes>,
+    pub loose: bool,
+    params_seen: usize,
 }
 
 pub fn literal_text(session: &Session, symbol: Symbol) -> &str {
@@ -172,6 +174,13 @@ impl<'s> Types<'s> {
 
     pub fn is_default(&self, item: ItemId) -> bool {
         self.session.items[item as usize].item.is_default
+    }
+
+    pub fn discriminant(&self, item: ItemId) -> Ty {
+        self.attribute_words(item, "repr")
+            .into_iter()
+            .find_map(int_named)
+            .map_or(Ty::ISIZE(), Ty::int)
     }
 
     pub fn attribute_words(&self, item: ItemId, name: &str) -> Vec<Symbol> {
@@ -293,6 +302,8 @@ impl<'s> Types<'s> {
             seen: Vec::new(),
             object: None,
             holes: None,
+            loose: false,
+            params_seen: usize::MAX,
         }
     }
 
@@ -1007,7 +1018,12 @@ impl Lowering<'_, '_, '_> {
         let tree = self.tree;
         let ty = &tree.types[id as usize];
         match &ty.kind {
-            TypeKind::Path(path) => self.path_ty(path),
+            TypeKind::Path(path) => {
+                let loose = replace(&mut self.loose, false);
+                let ty = self.path_ty(path);
+                self.loose = loose;
+                ty
+            }
             TypeKind::Ref(lifetime, mutable, inner) => {
                 let region = self.region(*lifetime);
                 let level = self.level();
@@ -1255,7 +1271,7 @@ impl Lowering<'_, '_, '_> {
             let message = format!("this trait has nothing named {name}");
             return self.problem(span, &message);
         };
-        let args = self.args(assoc, &args, constraint.args.as_deref(), None, span);
+        let args = self.args(assoc, &args, constraint.args.as_deref(), false, span);
         match &constraint.kind {
             hir::ConstraintKind::Type(ty) => {
                 let ty = self.ty(*ty);
@@ -1286,7 +1302,7 @@ impl Lowering<'_, '_, '_> {
         };
         let given = path.segments[path.resolved - 1].args.as_deref();
         let start = [Arg::Ty(self_ty)];
-        Some((id, self.args(id, &start, given, None, path.span)))
+        Some((id, self.args(id, &start, given, false, path.span)))
     }
 
     pub fn args(
@@ -1294,7 +1310,7 @@ impl Lowering<'_, '_, '_> {
         item: ItemId,
         start: &[Arg],
         given: Option<&hir::Args>,
-        infer: Option<bool>,
+        infer: bool,
         span: hir::Span,
     ) -> Args {
         let params = self.types.params(item);
@@ -1313,7 +1329,7 @@ impl Lowering<'_, '_, '_> {
             .iter()
             .filter(|arg| !matches!(arg, hir::Arg::Lifetime(_)))
             .peekable();
-        let infer = infer.unwrap_or(false) || self.holes.is_some() && others.peek().is_none();
+        let infer = infer && self.holes.is_some() && others.peek().is_none();
         for param in &params[list.len()..] {
             let made = match param.kind {
                 ParamKind::Lifetime => Arg::Region(match lifetimes.next() {
@@ -1372,11 +1388,11 @@ impl Lowering<'_, '_, '_> {
                             self.holes.as_mut().unwrap().konst(ty, span)
                         }
                         (None, Some(default)) => {
-                            let value = self
-                                .types
-                                .lowering(param.owner, &signature.tree, Elide::Erased)
-                                .konst(default, ty);
-                            subst(value, &list)
+                            let mut lowering =
+                                self.types
+                                    .lowering(param.owner, &signature.tree, Elide::Erased);
+                            lowering.params_seen = list.len();
+                            subst(lowering.konst(default, ty), &list)
                         }
                         (None, None) => {
                             self.problem(span, "a constant argument is missing");
@@ -1407,11 +1423,11 @@ impl Lowering<'_, '_, '_> {
 
     fn default_ty(&mut self, owner: ItemId, default: hir::TypeId, list: &[Arg]) -> Ty {
         let signature = self.types.signature(owner);
-        let ty = self
-            .types
-            .lowering(owner, &signature.tree, Elide::Is(Region::Static, 0))
-            .ty(default);
-        let ty = subst(ty, list);
+        let mut lowering =
+            self.types
+                .lowering(owner, &signature.tree, Elide::Is(Region::Static, 0));
+        lowering.params_seen = list.len();
+        let ty = subst(lowering.ty(default), list);
         if self.in_body { erase(ty) } else { ty }
     }
 
@@ -1506,6 +1522,7 @@ impl Lowering<'_, '_, '_> {
                     }
                 };
                 let args = self.types.identity(self.owner);
+                let args = Args::new(args.iter().copied().take(self.params_seen).collect());
                 Const::new(ConstKind::Unevaluated(ConstDef::Anon(made), args))
             }
         }
@@ -1540,21 +1557,21 @@ impl Lowering<'_, '_, '_> {
                 let given = path.segments[path.resolved - 1].args.as_deref();
                 match self.types.kind(item) {
                     ItemKind::Struct(..) | ItemKind::Union(..) | ItemKind::Enum(..) => {
-                        let args = self.args(item, &[], given, None, path.span);
+                        let args = self.args(item, &[], given, self.loose, path.span);
                         Ty::new(TyKind::Adt(item, args))
                     }
                     ItemKind::TypeAlias { .. } if self.types.is_foreign(item) => {
                         Ty::new(TyKind::Foreign(item))
                     }
                     ItemKind::TypeAlias { .. } => {
-                        let args = self.args(item, &[], given, None, path.span);
+                        let args = self.args(item, &[], given, self.loose, path.span);
                         let ty = self.types.type_of(item);
                         let ty = if self.in_body { erase(ty) } else { ty };
                         subst(ty, &args)
                     }
                     ItemKind::Trait(_) if let Some(qself) = path.qself => {
                         let self_ty = self.ty(qself);
-                        let args = self.args(item, &[Arg::Ty(self_ty)], given, None, path.span);
+                        let args = self.args(item, &[Arg::Ty(self_ty)], given, false, path.span);
                         let Some(segment) = path.segments.get(path.resolved) else {
                             return (Ty::ERROR(), path.segments.len());
                         };
@@ -1563,7 +1580,7 @@ impl Lowering<'_, '_, '_> {
                             return (Ty::ERROR(), path.segments.len());
                         };
                         let args =
-                            self.args(assoc, &args, segment.args.as_deref(), None, path.span);
+                            self.args(assoc, &args, segment.args.as_deref(), self.loose, path.span);
                         let ty = Ty::new(TyKind::Projection(assoc, args));
                         return (ty, path.resolved + 1);
                     }
@@ -1577,7 +1594,7 @@ impl Lowering<'_, '_, '_> {
         (ty, path.resolved)
     }
 
-    fn projection(&mut self, path: &hir::Path, index: usize, base: Ty) -> Ty {
+    pub fn projection(&mut self, path: &hir::Path, index: usize, base: Ty) -> Ty {
         let segment = &path.segments[index];
         let mut target = path.target;
         if let Target::Qualified = target
@@ -1606,7 +1623,7 @@ impl Lowering<'_, '_, '_> {
             return Ty::ERROR();
         };
         let args = if self.in_body { erase(args) } else { args };
-        let args = self.args(assoc, &args, segment.args.as_deref(), None, path.span);
+        let args = self.args(assoc, &args, segment.args.as_deref(), self.loose, path.span);
         Ty::new(TyKind::Projection(assoc, args))
     }
 }
