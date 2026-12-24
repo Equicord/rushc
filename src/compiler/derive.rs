@@ -210,7 +210,7 @@ pub fn derive(
     let plain = !generics
         .params
         .iter()
-        .any(|param| !matches!(param.kind, GenericKind::Lifetime(_)));
+        .any(|param| matches!(param.kind, GenericKind::Type(..)));
     let mut writer = Writer {
         session,
         source,
@@ -219,6 +219,7 @@ pub fn derive(
         output: Vec::new(),
     };
     let (traits, needs): (&[&str], &str) = match kind {
+        word::CLONE_TRAIT if is_union => (&["clone::TrivialClone", "clone::Clone"], "marker::Copy"),
         word::CLONE_TRAIT if with_copy && plain => {
             (&["clone::TrivialClone", "clone::Clone"], "clone::Clone")
         }

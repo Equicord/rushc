@@ -1343,7 +1343,7 @@ impl Session {
     fn find_derives(&mut self, tokens: &[Token], metas: &[Range], item: ItemId, place: &Place) {
         for meta in metas {
             let meta = &tokens[meta.start as usize..meta.end as usize];
-            if meta.len() < 3 || meta[0].symbol != word::DERIVE {
+            if meta.len() < 3 || ![word::DERIVE, word::DERIVE_CONST].contains(&meta[0].symbol) {
                 continue;
             }
             let list = &meta[2..meta.len() - 1];
@@ -2274,6 +2274,7 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::collect::Types;
     use crate::compiler::hir;
     use std::process::Command;
     use std::time::Instant;
@@ -2712,6 +2713,27 @@ mod tests {
             }
             for index in 0..session.assemblies.len() {
                 session.assembly(index);
+            }
+            if let Some(folder) = std::env::var_os("RUSHC_TYPES").map(PathBuf::from) {
+                let start = Instant::now();
+                let mut lists: HashMap<CrateId, String> = HashMap::new();
+                let mut types = Types::new(&mut session);
+                let mut index = 0;
+                while index < types.session.items.len() {
+                    let module = types.session.items[index].module;
+                    let krate = types.session.modules[module as usize].krate;
+                    let place = types.item_place(index as ItemId);
+                    let list = lists.entry(krate).or_default();
+                    for line in types.item_text(index as ItemId) {
+                        *list += &format!("{place}\t{line}\n");
+                    }
+                    index += 1;
+                }
+                println!("types of {index} items in {:?}", start.elapsed());
+                for (krate, name) in &names {
+                    let text = lists.remove(krate).unwrap_or_default();
+                    std::fs::write(folder.join(name), text).unwrap();
+                }
             }
             let mut kinds: HashMap<String, (usize, u32)> = HashMap::new();
             for problem in &session.problems {

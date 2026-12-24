@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 mod ast;
+mod collect;
 mod command;
 mod derive;
 mod expand;
@@ -12,3 +13,4 @@ mod object;
 mod parser;
 mod resolve;
 mod token;
+mod ty;
