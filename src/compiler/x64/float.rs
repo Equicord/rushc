@@ -352,7 +352,8 @@ impl Emitter<'_> {
                 to = self.first;
             }
         }
-        let from = self.vector(left, ty, to);
+        let scratch = if by == Rm::Reg(to) { self.first } else { to };
+        let from = self.vector(left, ty, scratch);
         self.simd3(scalar(ty, opcode), ty, to, from, by, 0);
         self.settle_vector(out, to);
     }
@@ -765,10 +766,14 @@ impl Emitter<'_> {
         self.s.asm.bind(take);
         let to = self.target(out, self.first);
         self.fetch_vector(to, yes, ty);
-        self.s.asm.branch(0xeb, done);
+        if !matches!(no, Value::Reg(no) if self.place(no) == Place::Reg(to)) {
+            self.s.asm.branch(0xeb, done);
+            self.s.asm.bind(skip);
+            self.fetch_vector(to, no, ty);
+            self.s.asm.bind(done);
+            return self.settle_vector(out, to);
+        }
         self.s.asm.bind(skip);
-        self.fetch_vector(to, no, ty);
-        self.s.asm.bind(done);
         self.settle_vector(out, to);
     }
 }

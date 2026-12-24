@@ -29,7 +29,7 @@ pub struct Scratch {
     pub(super) places: Vec<ArgPlace>,
     pub(super) moves: Vec<Move>,
     pub(super) labels: Vec<Label>,
-    uses: Vec<u8>,
+    pub(super) uses: Vec<u8>,
     defs: Vec<u8>,
     defined_at: Vec<u32>,
     spills: Vec<i32>,
@@ -285,7 +285,9 @@ impl Emitter<'_> {
                     .or_else(|| load(left, false, last_write, defined_at)),
                 Terminator::Test { value, .. } => {
                     if let Some((reg, at)) = producer(Value::Reg(value), defined_at)
-                        && let Inst::Overflow { flag, .. } = function.insts[at as usize]
+                        && let Inst::Overflow { flag, .. }
+                        | Inst::Exchange { done: flag, .. }
+                        | Inst::ExchangeWide { done: flag, .. } = function.insts[at as usize]
                         && flag == reg
                         && function.insts[at as usize + 1..block.range().end]
                             .iter()
@@ -585,6 +587,42 @@ impl Emitter<'_> {
                 results,
                 ..
             } => self.call(callee, signature, args, results),
+            Inst::MulAdd { out, a, b, c } => self.mul_add(out, a, b, c),
+            Inst::AtomicLoad { out, ref addr, .. } => self.load(out, addr),
+            Inst::AtomicStore {
+                ty,
+                ref addr,
+                value,
+                order,
+            } => self.atomic_store(ty, addr, value, order),
+            Inst::AtomicUpdate {
+                op,
+                out,
+                ref addr,
+                value,
+                ..
+            } => self.atomic_update(op, out, addr, value),
+            Inst::Exchange {
+                out,
+                done,
+                ref addr,
+                expected,
+                new,
+                ..
+            } => self.exchange(out, done, addr, expected, new),
+            Inst::ExchangeWide {
+                out,
+                done,
+                ref addr,
+                expected,
+                new,
+                ..
+            } => self.exchange_wide(out, done, addr, expected, new),
+            Inst::Fence {
+                order: Order::SeqCst,
+                compiler_only: false,
+            } => self.fence(),
+            Inst::Fence { .. } => {}
             Inst::Breakpoint => self.s.asm.bytes.push(0xcc),
             _ => self.fail(format!("{inst:?} is not supported")),
         }
@@ -868,11 +906,12 @@ impl Emitter<'_> {
 mod tests {
     use super::*;
     use crate::compiler::low::harness::compare;
-    use crate::compiler::low::random::Options;
+    use crate::compiler::low::random::{Options, Random, program};
     use crate::compiler::object::Arch;
+    use std::time::Instant;
 
     const LEVELS: [(&str, &[&str]); 3] = [
-        ("base", &[]),
+        ("base", &["cmpxchg16b"]),
         (
             "v3",
             &[
@@ -890,12 +929,19 @@ mod tests {
         (
             "v4",
             &[
-                "avx512bw", "avx512dq", "avx512vl", "bmi1", "bmi2", "lzcnt", "popcnt",
+                "avx512bw",
+                "avx512dq",
+                "avx512vl",
+                "cmpxchg16b",
+                "bmi1",
+                "bmi2",
+                "lzcnt",
+                "popcnt",
             ],
         ),
     ];
 
-    fn fuzz(os: Os, floats: bool, atomics: bool) {
+    fn fuzz(os: Os, floats: bool) {
         for (level, names) in LEVELS {
             let mut enabled = Features::default();
             for name in names {
@@ -910,11 +956,11 @@ mod tests {
                 os,
                 size: 40,
                 floats,
-                atomics,
             };
+            let kind = if floats { "floats" } else { "ints" };
             let mut scratch = Scratch::default();
             compare(
-                &format!("{os:?}-{level}"),
+                &format!("{os:?}-{kind}-{level}"),
                 &target,
                 options,
                 1000,
@@ -925,25 +971,65 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn speed() {
+        let target = low::Target {
+            arch: Arch::X64,
+            os: Os::Windows,
+            features: CMPXCHG16B,
+        };
+        for (size, floats) in [(10, false), (100, false), (1000, false), (100, true)] {
+            let mut random = Random(7);
+            let options = Options {
+                os: Os::Windows,
+                size,
+                floats,
+            };
+            let mut functions = Vec::new();
+            let mut insts = 0;
+            while insts < 400_000 {
+                let program = program(&mut random, options);
+                insts += program
+                    .functions
+                    .iter()
+                    .map(|it| it.insts.len())
+                    .sum::<usize>();
+                functions.extend(program.functions);
+            }
+            let mut scratch = Scratch::default();
+            let start = Instant::now();
+            for _ in 0..5 {
+                for function in &functions {
+                    let compiled = compile(function, &target, &mut scratch).unwrap();
+                    std::hint::black_box(compiled);
+                }
+            }
+            let rate = insts as f64 * 5.0 / start.elapsed().as_secs_f64() / 1e6;
+            let count = functions.len();
+            println!("{count} functions, {insts} instructions: {rate:.2} million per second");
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn windows_integers() {
-        fuzz(Os::Windows, false, false);
+        fuzz(Os::Windows, false);
     }
 
     #[test]
     #[ignore]
     fn windows_floats() {
-        fuzz(Os::Windows, true, false);
+        fuzz(Os::Windows, true);
     }
 
     #[test]
     #[ignore]
     fn linux_integers() {
-        fuzz(Os::Linux, false, false);
+        fuzz(Os::Linux, false);
     }
 
     #[test]
     #[ignore]
     fn linux_floats() {
-        fuzz(Os::Linux, true, false);
+        fuzz(Os::Linux, true);
     }
 }

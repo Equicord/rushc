@@ -303,6 +303,18 @@ impl Rules for X64Rules<'_> {
                 op: Overflow::MulUnsigned,
                 ..
             } => late(RDX),
+            Inst::AtomicUpdate { .. } => Clobbers {
+                early: 1 << RCX | 1 << RDX,
+                ..Clobbers::default()
+            },
+            Inst::Exchange { .. } => Clobbers {
+                early: 1 << RCX,
+                ..Clobbers::default()
+            },
+            Inst::ExchangeWide { .. } => Clobbers {
+                early: 1 << RCX | 1 << RDX | 1 << RBX,
+                ..Clobbers::default()
+            },
             _ if calls_helper(function, inst, self.features) => {
                 destroyed(Abi::of(Convention::C, self.os))
             }

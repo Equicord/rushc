@@ -18,12 +18,12 @@ pub fn power_of_two(op: Binary, ty: Type, right: Value) -> Option<u32> {
     }
 }
 
-fn signed(bits: u64, ty: Type) -> i64 {
+pub fn signed(bits: u64, ty: Type) -> i64 {
     let unused = 64 - ty.bytes() * 8;
     (bits << unused) as i64 >> unused
 }
 
-fn word(ty: Type) -> u8 {
+pub fn word(ty: Type) -> u8 {
     if ty == Type::I64 { 8 } else { 4 }
 }
 

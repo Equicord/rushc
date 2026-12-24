@@ -25,7 +25,6 @@ pub struct Options {
     pub os: Os,
     pub size: u32,
     pub floats: bool,
-    pub atomics: bool,
 }
 
 struct Region {
@@ -946,7 +945,7 @@ impl Builder<'_> {
                 self.arms(&blocks, depth);
             }
             20 | 21 if !self.callees.is_empty() && !self.in_loop => self.call(),
-            22 if self.options.atomics => self.atomic(),
+            22 => self.atomic(),
             _ => {
                 let value = self.random.below(1000);
                 self.push(Inst::Position(value));
@@ -1162,9 +1161,9 @@ impl Builder<'_> {
 
     fn atomic(&mut self) {
         let ty = self.random.pick(&INTS);
-        let mut addr = self.address(16, 1);
+        let mut addr = self.address(32, 1);
         addr.index = None;
-        addr.offset &= !15;
+        addr.offset = (addr.offset + 15) & !15;
         let order = self.random.pick(&[
             Order::Relaxed,
             Order::Acquire,
@@ -1173,15 +1172,82 @@ impl Builder<'_> {
         ]);
         let kind = self.random.below(6);
         if kind == 5 {
-            let base = self.reg(Type::I64);
-            let raw = self.reg(Type::I64);
-            self.push(Inst::Address { out: raw, addr });
-            self.push(Inst::Binary {
-                op: Binary::And,
-                out: base,
-                left: Value::Reg(raw),
-                right: Value::Bits(!15),
+            let slot = self.function.slots.len() as SlotId;
+            self.function.slots.push(Slot {
+                size: 32,
+                align: 16,
             });
+            let mut addr = Addr {
+                base: Base::Slot(slot),
+                index: None,
+                offset: 0,
+            };
+            self.push(Inst::FillMemory {
+                to: addr,
+                byte: 0x5a,
+                size: 32,
+                align: 16,
+            });
+            addr.offset = 16;
+            if self.random.chance(50) {
+                let out = self.reg(Type::I64);
+                self.push(Inst::Address { out, addr });
+                addr = Addr {
+                    base: Base::Reg(out),
+                    index: None,
+                    offset: 0,
+                };
+            }
+            let word = |it: &mut Self| match it.value(Type::I64, 1) {
+                Value::Reg(reg) => reg,
+                value => {
+                    let out = it.reg(Type::I64);
+                    it.push(Inst::Copy { out, value });
+                    out
+                }
+            };
+            let new = [word(self), word(self)];
+            let mut expected = [word(self), word(self)];
+            if self.random.chance(50) {
+                expected = [self.reg(Type::I64), self.reg(Type::I64)];
+                for (at, out) in expected.into_iter().enumerate() {
+                    let volatile = false;
+                    let addr = Addr {
+                        offset: addr.offset + at as i32 * 8,
+                        ..addr
+                    };
+                    self.push(Inst::Load {
+                        out,
+                        addr,
+                        volatile,
+                    });
+                }
+            }
+            let out = [self.reg(Type::I64), self.reg(Type::I64)];
+            let done = self.reg(Type::I8);
+            self.push(Inst::ExchangeWide {
+                out,
+                done,
+                addr,
+                expected,
+                new,
+                order,
+            });
+            for (ty, from) in [(Type::I64, out[0]), (Type::I64, out[1]), (Type::I8, done)] {
+                if let Some(to) = self.variable(ty) {
+                    self.push(Inst::Copy {
+                        out: to,
+                        value: Value::Reg(from),
+                    });
+                }
+            }
+            if let Some(out) = self.variable(Type::I64) {
+                self.push(Inst::Load {
+                    out,
+                    addr,
+                    volatile: false,
+                });
+            }
             let compiler_only = self.random.chance(50);
             return self.push(Inst::Fence {
                 order: Order::SeqCst,

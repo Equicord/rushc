@@ -1,3 +1,4 @@
+pub mod atomic;
 pub mod call;
 pub mod emit;
 mod encode;
