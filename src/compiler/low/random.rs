@@ -25,8 +25,11 @@ pub struct Options {
     pub os: Os,
     pub size: u32,
     pub floats: bool,
+    pub unwinding: bool,
+    pub merge: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Region {
     base: Base,
     size: u32,
@@ -35,6 +38,7 @@ struct Region {
 struct Draft {
     insts: Vec<Inst>,
     end: Terminator,
+    pad: Option<PadId>,
     cold: bool,
 }
 
@@ -47,8 +51,11 @@ struct Builder<'a> {
     variables: Vec<Reg>,
     regions: Vec<Region>,
     callees: &'a [Signature],
+    quiet: &'a [bool],
     first_callee: usize,
+    data: SymbolId,
     in_loop: bool,
+    pad: Option<PadId>,
 }
 
 impl Random {
@@ -185,9 +192,13 @@ impl Random {
 }
 
 pub fn program(random: &mut Random, options: Options) -> Program {
-    let count = 1 + random.below(4) as usize;
+    let least = 1 + options.unwinding as usize;
+    let count = least + random.below(4) as usize;
     let signatures: Vec<Signature> = (0..count)
-        .map(|at| random.signature(options, at == 0))
+        .map(|at| random.signature(options, at < least))
+        .collect();
+    let quiet: Vec<bool> = (0..count)
+        .map(|at| !options.unwinding || at == 0 || at > 1 && random.chance(30))
         .collect();
     let mut program = Program::default();
     for _ in 0..random.below(3) {
@@ -219,8 +230,11 @@ pub fn program(random: &mut Random, options: Options) -> Program {
             variables: Vec::new(),
             regions: Vec::new(),
             callees: &signatures[at + 1..],
+            quiet: &quiet[at..],
             first_callee: at + 1,
+            data: program.data.len() as SymbolId,
             in_loop: false,
+            pad: None,
             random,
         };
         for (data, bytes) in program.data.iter().enumerate() {
@@ -228,6 +242,9 @@ pub fn program(random: &mut Random, options: Options) -> Program {
                 base: Base::Symbol((count + data) as SymbolId),
                 size: bytes.len() as u32,
             });
+        }
+        if options.unwinding {
+            builder.function.signatures.push(signatures[0].clone());
         }
         let function = builder.build(&signatures[at], at == 0);
         program.functions.push(function);
@@ -255,6 +272,20 @@ impl Builder<'_> {
             base: Base::Reg(blob),
             size: VARIABLES,
         });
+        let home = Addr {
+            base: Base::Slot(0),
+            index: None,
+            offset: 0,
+        };
+        if self.options.unwinding {
+            self.function.slots.push(Slot { size: 8, align: 8 });
+            self.push(Inst::Store {
+                ty: Type::I64,
+                addr: home,
+                value: Value::Reg(blob),
+                volatile: false,
+            });
+        }
         for _ in 0..self.random.below(5) {
             let size = if self.random.chance(5) {
                 self.random.below(40_000) + 1
@@ -285,27 +316,7 @@ impl Builder<'_> {
                 size,
             });
         }
-        let most = if self.random.chance(30) { 40 } else { 8 };
-        for _ in 0..2 + self.random.below(most) {
-            let ty = self.random.types(self.options);
-            let out = self.reg(ty);
-            if ty.bytes() <= 8 && self.random.chance(40) {
-                let value = Value::Bits(self.random.bits(ty));
-                self.push(Inst::Copy { out, value });
-            } else {
-                let offset = self.random.below(VARIABLES - 16) as i32;
-                self.push(Inst::Load {
-                    out,
-                    addr: Addr {
-                        base: Base::Reg(blob),
-                        index: None,
-                        offset,
-                    },
-                    volatile: false,
-                });
-            }
-            self.variables.push(out);
-        }
+        self.fresh(blob);
         let count = 1 + self.random.below(self.options.size);
         for _ in 0..count {
             self.statement(0);
@@ -356,17 +367,63 @@ impl Builder<'_> {
             .collect();
         let list = self.list(&values);
         self.drafts[self.at].end = Terminator::Return(list);
+        for id in 0..self.function.pads.len() {
+            self.pad = Some(id as PadId);
+            self.at = self.block() as usize;
+            self.function.pads[id].entry = self.at as BlockId;
+            let blob = self.reg(Type::I64);
+            self.push(Inst::Load {
+                out: blob,
+                addr: home,
+                volatile: false,
+            });
+            self.regions.retain(|it| !matches!(it.base, Base::Reg(_)));
+            self.regions.push(Region {
+                base: Base::Reg(blob),
+                size: VARIABLES,
+            });
+            self.variables.clear();
+            self.fresh(blob);
+            for _ in 0..1 + self.random.below(6) {
+                self.statement(0);
+            }
+            self.drafts[self.at].end = Terminator::Resume;
+        }
         for draft in self.drafts {
             let start = self.function.insts.len() as u32;
             self.function.insts.extend(draft.insts);
             self.function.blocks.push(Block {
                 insts: start..self.function.insts.len() as u32,
                 terminator: draft.end,
-                pad: None,
+                pad: draft.pad,
                 cold: draft.cold,
             });
         }
         self.function
+    }
+
+    fn fresh(&mut self, blob: Reg) {
+        let most = if self.random.chance(30) { 40 } else { 8 };
+        for _ in 0..2 + self.random.below(most) {
+            let ty = self.random.types(self.options);
+            let out = self.reg(ty);
+            if ty.bytes() <= 8 && self.random.chance(40) {
+                let value = Value::Bits(self.random.bits(ty));
+                self.push(Inst::Copy { out, value });
+            } else {
+                let offset = self.random.below(VARIABLES - 16) as i32;
+                self.push(Inst::Load {
+                    out,
+                    addr: Addr {
+                        base: Base::Reg(blob),
+                        index: None,
+                        offset,
+                    },
+                    volatile: false,
+                });
+            }
+            self.variables.push(out);
+        }
     }
 
     fn block(&mut self) -> BlockId {
@@ -374,6 +431,7 @@ impl Builder<'_> {
         self.drafts.push(Draft {
             insts: Vec::new(),
             end: Terminator::Unreachable,
+            pad: self.pad,
             cold,
         });
         self.drafts.len() as BlockId - 1
@@ -821,7 +879,8 @@ impl Builder<'_> {
     }
 
     fn statement(&mut self, depth: u32) {
-        match self.random.below(24) {
+        let kinds = if self.options.unwinding { 27 } else { 24 };
+        match self.random.below(kinds) {
             0..9 => {
                 let at = self.random.below(self.variables.len() as u32) as usize;
                 let out = self.variables[at];
@@ -946,6 +1005,7 @@ impl Builder<'_> {
             }
             20 | 21 if !self.callees.is_empty() && !self.in_loop => self.call(),
             22 => self.atomic(),
+            23..27 if self.options.unwinding && !self.in_loop => self.throw_or_catch(),
             _ => {
                 let value = self.random.below(1000);
                 self.push(Inst::Position(value));
@@ -1092,6 +1152,9 @@ impl Builder<'_> {
 
     fn call(&mut self) {
         let at = self.random.below(self.callees.len() as u32) as usize;
+        if (self.quiet[0] || self.pad.is_some()) && !self.quiet[at + 1] {
+            return;
+        }
         let signature = &self.callees[at];
         let mut args = Vec::new();
         for (at, param) in signature.params.iter().enumerate() {
@@ -1143,12 +1206,13 @@ impl Builder<'_> {
             Callee::Symbol(symbol)
         };
         let [args, list] = [&args, &results].map(|it| self.list(it));
+        let unwind = self.unwind();
         self.push(Inst::Call {
             callee,
             signature: at as SignatureId + 1,
             args,
             results: list,
-            unwind: None,
+            unwind,
         });
         for value in results {
             let Value::Reg(from) = value else { continue };
@@ -1157,6 +1221,72 @@ impl Builder<'_> {
                 self.push(Inst::Copy { out, value });
             }
         }
+    }
+
+    fn unwind(&mut self) -> Option<PadId> {
+        if !self.options.unwinding || self.pad.is_some() || self.random.chance(30) {
+            return None;
+        }
+        let count = self.function.pads.len() as u32;
+        let known = |it: &mut Self| (count > 0).then(|| it.random.below(count));
+        if self.random.chance(40) {
+            return known(self);
+        }
+        let outer = known(self).filter(|_| self.random.chance(60));
+        self.function.pads.push(Pad {
+            kind: PadKind::Cleanup,
+            entry: 0,
+            outer,
+        });
+        Some(count)
+    }
+
+    fn throw_or_catch(&mut self) {
+        let throw = (self.first_callee + self.callees.len()) as SymbolId + self.data;
+        if self.first_callee == 1 && self.pad.is_none() {
+            let mut address = |base| {
+                let out = self.reg(Type::I64);
+                self.push(Inst::Address {
+                    out,
+                    addr: Addr {
+                        base,
+                        index: None,
+                        offset: 0,
+                    },
+                });
+                out
+            };
+            let body = address(Base::Symbol(1));
+            let handler = address(Base::Symbol(throw + 1));
+            let data = self.function.params[0];
+            let out = self.reg(Type::I32);
+            self.push(Inst::Catch {
+                out,
+                body,
+                data,
+                handler,
+            });
+            if let Some(to) = self.variable(Type::I32) {
+                self.push(Inst::Copy {
+                    out: to,
+                    value: Value::Reg(out),
+                });
+            }
+            return;
+        }
+        if self.quiet[0] || self.pad.is_some() {
+            return;
+        }
+        let value = self.value(Type::I64, 1);
+        let args = self.list(&[value]);
+        let unwind = self.unwind();
+        self.push(Inst::Call {
+            callee: Callee::Symbol(throw),
+            signature: self.callees.len() as SignatureId + 1,
+            args,
+            results: List::default(),
+            unwind,
+        });
     }
 
     fn atomic(&mut self) {

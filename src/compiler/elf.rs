@@ -171,10 +171,18 @@ pub fn write(object: &Object) -> Result<Vec<u8>, String> {
         }
     };
     for (symbol, index) in object.symbols.iter().zip(&indexes) {
+        let group = symbol
+            .place
+            .and_then(|(section, _)| object.sections[section as usize].group);
+        let global = if matches!(group, Some(Group::Any(_))) {
+            2
+        } else {
+            1
+        };
         let (binding, visibility) = match symbol.linkage {
             Linkage::Local => (0, 0),
-            Linkage::Hidden => (1, 2),
-            Linkage::Global => (1, 0),
+            Linkage::Hidden => (global, 2),
+            Linkage::Global => (global, 0),
             Linkage::Weak => (2, 0),
         };
         let kind = match symbol.kind {

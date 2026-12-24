@@ -1,6 +1,7 @@
 use super::call::{Abi, ArgPlace, Layout, Move, X64Rules};
 use super::encode::*;
 use super::features::{self, *};
+use super::unwind::Step;
 use super::{Assembler, Cond, Label, Place as Bound};
 use crate::compiler::low::{self, *};
 use crate::compiler::object::{Os, RelocKind, SymbolId};
@@ -37,6 +38,8 @@ pub struct Scratch {
     literals: Vec<u8>,
     tables: Vec<Table>,
     positions: Vec<(Label, u32)>,
+    pub(super) sites: Vec<(Label, PadId)>,
+    pub(super) pads: Vec<(Label, PadId)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +67,11 @@ pub struct Frame {
     pub base: u8,
     pub bias: i32,
     pub aligned: Option<Aligned>,
+    pub steps: Vec<(u8, Step)>,
+    pub thrown: i32,
+    pub inner: u32,
+    pub inner_vectors: u32,
+    pub inner_steps: Vec<(u8, Step)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +96,10 @@ pub struct Emitter<'a> {
     pub kept: Option<Reg>,
     pub literal_align: u32,
     pub error: Option<String>,
+    pub handled: bool,
+    pub pad: Option<PadId>,
+    pub called: usize,
+    pub end: Label,
 }
 
 pub fn compile(
@@ -96,9 +108,12 @@ pub fn compile(
     scratch: &mut Scratch,
 ) -> Result<Compiled, String> {
     let signature = &function.signatures[function.signature as usize];
-    let abi = Abi::of(signature.convention, target.os);
+    let mut abi = Abi::of(signature.convention, target.os);
     let features = features::expand(Features(function.features.0 | target.features.0));
     let windows = target.os == Os::Windows;
+    if windows && !function.pads.is_empty() {
+        abi.saved |= Abi::of(Convention::C, target.os).saved;
+    }
     scratch.layouts.clear();
     scratch.places.clear();
     for signature in &function.signatures {
@@ -108,7 +123,10 @@ pub fn compile(
     scratch.literals.clear();
     scratch.tables.clear();
     scratch.positions.clear();
+    scratch.sites.clear();
+    scratch.pads.clear();
     scratch.alloc.arrange(function, windows);
+    let handled = scratch.alloc.pads.contains(&true);
     let kept = signature
         .params
         .iter()
@@ -129,6 +147,10 @@ pub fn compile(
         kept,
         literal_align: 1,
         error: None,
+        handled,
+        pad: None,
+        called: 0,
+        end: Label(0),
     };
     emitter.select();
     let Scratch {
@@ -138,7 +160,14 @@ pub fn compile(
         places,
         ..
     } = &mut *emitter.s;
-    let rules = X64Rules::new(target.os, abi, features, layouts, places);
+    let rules = X64Rules {
+        os: target.os,
+        abi,
+        features,
+        layouts,
+        places,
+        framed: windows && handled,
+    };
     alloc.allocate(function, selection, &rules, kept);
     emitter.lay_out_frame();
     emitter.prologue();
@@ -308,11 +337,19 @@ impl Emitter<'_> {
 
     fn lay_out_frame(&mut self) {
         let function = self.function;
-        let used = self.s.alloc.used & self.abi.saved;
-        let mut calls = false;
+        let framed = self.handled && self.os == Os::Windows;
+        let used = self.s.alloc.used & self.abi.saved | (framed as u64) << RBP;
+        let mut calls = self.handled;
         let mut outgoing = 0;
+        let mut inner = 32;
         for &id in &self.s.alloc.order {
-            for at in function.blocks[id as usize].range() {
+            let block = &function.blocks[id as usize];
+            let outgoing = if framed && block.pad.is_some() {
+                &mut inner
+            } else {
+                &mut outgoing
+            };
+            for at in block.range() {
                 let inst = &function.insts[at];
                 let area = match *inst {
                     Inst::Call { signature, .. } => Some(self.s.layouts[signature as usize].stack),
@@ -323,7 +360,7 @@ impl Emitter<'_> {
                 };
                 if let Some(area) = area {
                     calls = true;
-                    outgoing = outgoing.max(area);
+                    *outgoing = area.max(*outgoing);
                 }
             }
         }
@@ -332,6 +369,10 @@ impl Emitter<'_> {
         let vectors = used | scratches & self.abi.saved;
 
         let mut at = outgoing as u64;
+        if self.handled {
+            self.frame.thrown = at.next_multiple_of(8) as i32;
+            at = self.frame.thrown as u64 + 8;
+        }
         self.s.spills.clear();
         for &size in &self.s.alloc.spills {
             at = at.next_multiple_of(size.min(16) as u64);
@@ -381,26 +422,82 @@ impl Emitter<'_> {
         if at != 0 || calls {
             self.frame.size = (at as u32 + pushed).next_multiple_of(16) - pushed;
         }
+        if framed {
+            self.frame.base = RBP;
+            self.frame.bias = (self.frame.size & !15).min(128) as i32;
+            self.frame.inner_vectors = inner.next_multiple_of(16);
+            let size = self.frame.inner_vectors + self.frame.vectors.len() as u32 * 16;
+            self.frame.inner = (size + pushed).next_multiple_of(16) - pushed;
+        }
     }
 
-    fn prologue(&mut self) {
+    fn enter(&mut self, size: u32) -> Vec<(u8, Step)> {
+        let start = self.s.asm.bytes.len();
+        let mut steps = Vec::with_capacity(self.frame.pushes.len() + 2);
+        if self.pad.is_some() {
+            let home = Rm::Mem(Spot::at(RSP, 16));
+            self.s.asm.sized(8, 0x89, RDX, home, 0);
+        }
         for at in 0..self.frame.pushes.len() {
             let register = self.frame.pushes[at];
             if register >= 8 {
                 self.s.asm.bytes.push(0x41);
             }
             self.s.asm.bytes.push(0x50 | register & 7);
+            steps.push(((self.s.asm.bytes.len() - start) as u8, Step::Push(register)));
         }
-        let size = self.frame.size;
         if size >= 4096 {
             self.probe(size);
         } else if size > 0 {
             self.add_sp(-(size as i32));
         }
+        if size > 0 {
+            steps.push(((self.s.asm.bytes.len() - start) as u8, Step::Allocate(size)));
+        }
+        steps
+    }
+
+    fn enter_funclet(&mut self) {
+        let start = self.s.asm.bytes.len();
+        let mut steps = self.enter(self.frame.inner);
+        for at in 0..self.frame.vectors.len() {
+            let offset = self.frame.inner_vectors + at as u32 * 16;
+            let register = self.frame.vectors[at].0;
+            self.store_vector(Type::V128, register, Spot::at(RSP, offset as i32));
+            let end = (self.s.asm.bytes.len() - start) as u8;
+            steps.push((end, Step::Vector(register, offset)));
+        }
+        self.lea(RBP, Spot::at(RDX, self.frame.bias));
+        self.frame.inner_steps = steps;
+    }
+
+    fn leave_funclet(&mut self) {
+        for at in 0..self.frame.vectors.len() {
+            let offset = self.frame.inner_vectors + at as u32 * 16;
+            let from = Rm::Mem(Spot::at(RSP, offset as i32));
+            self.load_vector(Type::V128, self.frame.vectors[at].0, from);
+        }
+        self.leave(self.frame.inner);
+    }
+
+    fn prologue(&mut self) {
+        let mut steps = self.enter(self.frame.size);
+        if self.frame.base == RBP {
+            self.lea(RBP, Spot::at(RSP, self.frame.bias));
+            let end = self.s.asm.bytes.len() as u8;
+            steps.push((end, Step::Frame(self.frame.bias as u8)));
+        }
         for at in 0..self.frame.vectors.len() {
             let (register, offset) = self.frame.vectors[at];
             let to = self.local(offset);
             self.store_vector(Type::V128, register, to);
+            let end = self.s.asm.bytes.len() as u8;
+            steps.push((end, Step::Vector(register, offset as u32)));
+        }
+        self.frame.steps = steps;
+        if self.frame.base == RBP {
+            let help = self.local(self.frame.thrown);
+            self.store_bits(Type::I64, help, -2i64 as u64);
         }
         if let Some(aligned) = self.frame.aligned {
             let start = self.local(aligned.region + aligned.align as i32 - 16);
@@ -457,8 +554,15 @@ impl Emitter<'_> {
             let from = self.local(offset);
             self.load_vector(Type::V128, register, Rm::Mem(from));
         }
-        if self.frame.size > 0 {
-            self.add_sp(self.frame.size as i32);
+        if self.handled && self.called == self.s.asm.bytes.len() {
+            self.s.asm.bytes.push(0x90);
+        }
+        self.leave(self.frame.size);
+    }
+
+    fn leave(&mut self, size: u32) {
+        if size > 0 {
+            self.add_sp(size as i32);
         }
         for at in (0..self.frame.pushes.len()).rev() {
             let register = self.frame.pushes[at];
@@ -481,6 +585,24 @@ impl Emitter<'_> {
             let id = self.s.alloc.order[at];
             self.next = self.s.alloc.order.get(at + 1).copied().unwrap_or(NONE);
             let block = &function.blocks[id as usize];
+            self.pad = block.pad;
+            if let Some(pad) = block.pad
+                && function.pads[pad as usize].entry == id
+            {
+                let windows = self.os == Os::Windows;
+                if windows {
+                    self.s.asm.align(16, Some(0xcc), 15);
+                }
+                let label = self.s.asm.label();
+                self.s.asm.bind(label);
+                self.s.pads.push((label, pad));
+                if windows {
+                    self.enter_funclet();
+                } else {
+                    let thrown = self.local(self.frame.thrown);
+                    self.store_small(8, RAX, thrown);
+                }
+            }
             self.s.asm.bind(self.s.labels[id as usize]);
             for index in block.range() {
                 if !self.s.selection.skip[index] {
@@ -585,8 +707,18 @@ impl Emitter<'_> {
                 signature,
                 args,
                 results,
-                ..
-            } => self.call(callee, signature, args, results),
+                unwind,
+            } => {
+                self.call(callee, signature, args);
+                self.called(unwind);
+                self.collect(signature, results);
+            }
+            Inst::Catch {
+                out,
+                body,
+                data,
+                handler,
+            } => self.catch(out, [body, data, handler]),
             Inst::MulAdd { out, a, b, c } => self.mul_add(out, a, b, c),
             Inst::AtomicLoad { out, ref addr, .. } => self.load(out, addr),
             Inst::AtomicStore {
@@ -654,7 +786,37 @@ impl Emitter<'_> {
             Terminator::Return(list) => self.give(list),
             Terminator::Unreachable => self.s.asm.bytes.push(0xcc),
             Terminator::Trap => self.s.asm.bytes.extend_from_slice(&[0x0f, 0x0b]),
-            Terminator::Resume => self.fail("resume is not supported".to_string()),
+            Terminator::Resume if self.os == Os::Windows => self.leave_funclet(),
+            Terminator::Resume => {
+                let outer = block
+                    .pad
+                    .and_then(|it| self.function.pads[it as usize].outer);
+                if let Some(outer) = outer {
+                    let entry = self.function.pads[outer as usize].entry;
+                    let to = self.s.labels[entry as usize];
+                    return self.s.asm.branch(0xeb, to);
+                }
+                let thrown = self.local(self.frame.thrown);
+                self.load_small(8, RDI, Rm::Mem(thrown));
+                let resume = self.helper(Helper::ResumeUnwind);
+                self.s.asm.call(resume);
+                self.called(None);
+            }
+        }
+    }
+
+    pub fn called(&mut self, unwind: Option<PadId>) {
+        self.called = self.s.asm.bytes.len();
+        if let Some(pad) = self.pad.filter(|_| self.os == Os::Windows)
+            && self.function.pads[pad as usize].kind == PadKind::Terminate
+            && unwind.is_some()
+        {
+            self.fail("a call in a terminating pad has a pad of its own".to_string());
+        }
+        if self.handled && (self.os != Os::Windows || self.pad.is_none()) {
+            let label = self.s.asm.label();
+            self.s.asm.bind(label);
+            self.s.sites.push((label, unwind.unwrap_or(NONE)));
         }
     }
 
@@ -783,8 +945,10 @@ impl Emitter<'_> {
         }
     }
 
-    fn finish(self) -> Result<Compiled, String> {
+    fn finish(mut self) -> Result<Compiled, String> {
         let function = self.function;
+        self.end = self.s.asm.label();
+        self.s.asm.bind(self.end);
         if !self.s.tables.is_empty() {
             self.s.asm.align(4, Some(0xcc), 3);
         }
@@ -827,7 +991,7 @@ impl Emitter<'_> {
             kind: PieceKind::Code,
             align: 16,
             references: references.collect(),
-            data: code.bytes,
+            data: Vec::new(),
         }];
         if !self.s.literals.is_empty() {
             pieces.push(Piece {
@@ -837,6 +1001,7 @@ impl Emitter<'_> {
                 references: Vec::new(),
             });
         }
+        self.unwind_tables(&code, &mut pieces);
         let positions = self.s.positions.iter().map(|&(label, value)| {
             let at = match code.labels[label.0 as usize] {
                 Bound::At(at) => at,
@@ -844,10 +1009,9 @@ impl Emitter<'_> {
             };
             (at, value)
         });
-        Ok(Compiled {
-            pieces,
-            positions: positions.collect(),
-        })
+        let positions = positions.collect();
+        pieces[0].data = code.bytes;
+        Ok(Compiled { pieces, positions })
     }
 
     pub fn fail(&mut self, message: String) {
@@ -905,7 +1069,7 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::low::harness::compare;
+    use crate::compiler::low::harness::{compare, terminate};
     use crate::compiler::low::random::{Options, Random, program};
     use crate::compiler::object::Arch;
     use std::time::Instant;
@@ -941,7 +1105,7 @@ mod tests {
         ),
     ];
 
-    fn fuzz(os: Os, floats: bool) {
+    fn fuzz(os: Os, kind: &str) {
         for (level, names) in LEVELS {
             let mut enabled = Features::default();
             for name in names {
@@ -955,9 +1119,10 @@ mod tests {
             let options = Options {
                 os,
                 size: 40,
-                floats,
+                floats: kind != "ints",
+                unwinding: kind == "unwinding",
+                merge: level == "v3",
             };
-            let kind = if floats { "floats" } else { "ints" };
             let mut scratch = Scratch::default();
             compare(
                 &format!("{os:?}-{kind}-{level}"),
@@ -983,6 +1148,8 @@ mod tests {
                 os: Os::Windows,
                 size,
                 floats,
+                unwinding: false,
+                merge: false,
             };
             let mut functions = Vec::new();
             let mut insts = 0;
@@ -1012,24 +1179,54 @@ mod tests {
     #[test]
     #[ignore]
     fn windows_integers() {
-        fuzz(Os::Windows, false);
+        fuzz(Os::Windows, "ints");
     }
 
     #[test]
     #[ignore]
     fn windows_floats() {
-        fuzz(Os::Windows, true);
+        fuzz(Os::Windows, "floats");
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_unwinding() {
+        fuzz(Os::Windows, "unwinding");
     }
 
     #[test]
     #[ignore]
     fn linux_integers() {
-        fuzz(Os::Linux, false);
+        fuzz(Os::Linux, "ints");
     }
 
     #[test]
     #[ignore]
     fn linux_floats() {
-        fuzz(Os::Linux, true);
+        fuzz(Os::Linux, "floats");
+    }
+
+    #[test]
+    #[ignore]
+    fn linux_unwinding() {
+        fuzz(Os::Linux, "unwinding");
+    }
+
+    #[test]
+    #[ignore]
+    fn terminating() {
+        for (os, nested) in [(Os::Windows, " -1073740791"), (Os::Linux, "1 stop 7")] {
+            let target = low::Target {
+                arch: Arch::X64,
+                os,
+                features: Features::default(),
+            };
+            let name = format!("{os:?}-terminating");
+            let mut scratch = Scratch::default();
+            let output = terminate(&name, &target, &mut |it| compile(it, &target, &mut scratch));
+            let expected =
+                format!("0: stop 7\n1: {nested}\n2: 2 stop 7\n3: passed 0\n4: returned 0\n");
+            assert_eq!(output, expected);
+        }
     }
 }

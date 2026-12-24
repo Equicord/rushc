@@ -15,6 +15,7 @@ pub struct Machine<'a> {
     program: &'a Program,
     pub memory: Vec<u8>,
     data: Vec<u64>,
+    thrown: u64,
     pub steps: u64,
 }
 
@@ -253,6 +254,7 @@ impl<'a> Machine<'a> {
             program,
             memory: vec![0; BLOB],
             data: Vec::new(),
+            thrown: 0,
             steps: 0,
         };
         machine.memory.extend_from_slice(blob);
@@ -288,13 +290,16 @@ impl<'a> Machine<'a> {
 
     fn symbol(&self, symbol: SymbolId) -> u64 {
         match (symbol as usize).checked_sub(self.program.functions.len()) {
-            Some(data) => self.data[data],
-            None => FUNCTIONS + symbol as u64,
+            Some(data) if data < self.data.len() => self.data[data],
+            _ => FUNCTIONS + symbol as u64,
         }
     }
 
-    pub fn call(&mut self, id: usize, args: &[Bits]) -> Vec<Bits> {
-        let function = &self.program.functions[id];
+    pub fn call(&mut self, id: usize, args: &[Bits]) -> Option<Vec<Bits>> {
+        let Some(function) = self.program.functions.get(id) else {
+            self.thrown = args[0][0];
+            return (!self.thrown.is_multiple_of(3)).then(Vec::new);
+        };
         let start = self.memory.len();
         let mut regs = vec![[0u64; 8]; function.regs.len()];
         let signature = &function.signatures[function.signature as usize];
@@ -314,10 +319,17 @@ impl<'a> Machine<'a> {
             .map(|it| self.reserve(it.size as usize, it.align as usize))
             .collect();
         let mut block = 0;
-        let results = loop {
+        let results = 'blocks: loop {
             let current = &function.blocks[block as usize];
             for inst in &function.insts[current.range()] {
-                self.step(function, inst, &mut regs, &slots);
+                if !self.step(function, inst, &mut regs, &slots) {
+                    regs.fill([0x5a5a_5a5a_5a5a_5a5a; 8]);
+                    let Some(pad) = function.unwind(inst) else {
+                        break 'blocks None;
+                    };
+                    block = function.pads[pad as usize].entry;
+                    continue 'blocks;
+                }
             }
             let value = |value: Value| match value {
                 Value::Reg(reg) => regs[reg as usize],
@@ -359,10 +371,15 @@ impl<'a> Machine<'a> {
                     case.map_or(otherwise, |it| it.1)
                 }
                 Terminator::Return(list) => {
-                    break function.values[list.range()]
-                        .iter()
-                        .map(|it| value(*it))
-                        .collect();
+                    let values = function.values[list.range()].iter();
+                    break Some(values.map(|it| value(*it)).collect());
+                }
+                Terminator::Resume => {
+                    let pad = current.pad.map(|it| &function.pads[it as usize]);
+                    let Some(outer) = pad.and_then(|it| it.outer) else {
+                        break None;
+                    };
+                    function.pads[outer as usize].entry
                 }
                 ref other => panic!("reached {other:?} in block {block}"),
             };
@@ -371,7 +388,7 @@ impl<'a> Machine<'a> {
         results
     }
 
-    fn step(&mut self, function: &Function, inst: &Inst, regs: &mut [Bits], slots: &[u64]) {
+    fn step(&mut self, function: &Function, inst: &Inst, regs: &mut [Bits], slots: &[u64]) -> bool {
         self.steps += 1;
         let ty = |reg: Reg| function.regs[reg as usize];
         let one = |bits: u64| [bits, 0, 0, 0, 0, 0, 0, 0];
@@ -611,14 +628,27 @@ impl<'a> Machine<'a> {
                     .iter()
                     .map(|it| all(*it))
                     .collect();
-                let values = self.call(id as usize, &args);
+                let Some(values) = self.call(id as usize, &args) else {
+                    return false;
+                };
                 for (out, value) in function.values[results.range()].iter().zip(values) {
                     if let Value::Reg(out) = *out {
                         regs[out as usize] = value;
                     }
                 }
             }
+            Inst::Catch {
+                out, body, data, ..
+            } => {
+                let data = reg(data);
+                let done = self.call((reg(body) - FUNCTIONS) as usize, &[one(data)]);
+                if done.is_none() {
+                    self.write(data, 8, one(self.thrown));
+                }
+                regs[out as usize] = one(done.is_none() as u64);
+            }
             _ => panic!("{inst:?} cannot be interpreted"),
         }
+        true
     }
 }

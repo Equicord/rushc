@@ -1,3 +1,7 @@
+#![feature(rustc_attrs)]
+#![allow(internal_features)]
+
+use std::any::Any;
 use std::io::Write;
 
 type Case = extern "C" fn(*mut u8);
@@ -7,6 +11,26 @@ unsafe extern "C" {
     static rushc_blobs: [u8; 0];
     static rushc_count: u64;
     fn guarded(case: Case, blob: *mut u8) -> u64;
+}
+
+unsafe extern "Rust" {
+    #[rustc_std_internal_symbol]
+    fn __rust_panic_cleanup(payload: *mut u8) -> Box<dyn Any + Send + 'static>;
+}
+
+#[unsafe(no_mangle)]
+extern "C-unwind" fn rushc_throw(value: u64) {
+    if value % 3 == 0 {
+        std::panic::resume_unwind(Box::new(value));
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rushc_caught(data: *mut u64, exception: *mut u8) {
+    unsafe {
+        let payload = __rust_panic_cleanup(exception);
+        data.write_unaligned(*payload.downcast::<u64>().unwrap());
+    }
 }
 
 #[cfg(windows)]

@@ -63,12 +63,17 @@ fn mounted(path: &Path) -> String {
 
 pub fn compare(name: &str, target: &Target, options: Options, count: u64, compile: Compile) {
     let mut unit = Unit::new(*target);
+    if options.merge {
+        unit.merge_sections();
+    }
     let cases = unit.symbol("rushc_cases", Linkage::Global, SymbolKind::Data);
     let blobs = unit.symbol("rushc_blobs", Linkage::Global, SymbolKind::Data);
     let total = unit.symbol("rushc_count", Linkage::Global, SymbolKind::Data);
     let mut table = Vec::new();
     let mut contents = Vec::new();
     let mut programs = Vec::new();
+    let externals = ["rushc_throw", "rushc_caught"]
+        .map(|name| unit.symbol(name, Linkage::Global, SymbolKind::Function));
     let read = |name| std::env::var(name).ok().and_then(|it| it.parse().ok());
     let count = read("RUSHC_COUNT").unwrap_or(count);
     let mut seed = read("RUSHC_SEED").unwrap_or(0);
@@ -107,7 +112,11 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
             };
             for reference in compiled.pieces.iter_mut().flat_map(|it| &mut it.references) {
                 if let Referent::Symbol(symbol) = &mut reference.to {
-                    *symbol += first;
+                    let own = program.functions.len() + program.data.len();
+                    *symbol = match (*symbol as usize).checked_sub(own) {
+                        Some(at) => externals[at],
+                        None => *symbol + first,
+                    };
                 }
             }
             unit.function(first + at as u32, compiled, None);
@@ -176,4 +185,91 @@ pub fn compare(name: &str, target: &Target, options: Options, count: u64, compil
         std::fs::write(Path::new(&folder).join(format!("{name}.txt")), text).unwrap();
         panic!("{name} differs from the interpreter");
     }
+}
+
+pub fn terminate(name: &str, target: &Target, compile: Compile) -> String {
+    let param = Param {
+        ty: Type::I64,
+        pass: Pass::Direct,
+        extend: Extend::None,
+    };
+    let signature = Signature {
+        convention: Convention::C,
+        params: vec![param],
+        results: Vec::new(),
+        fixed: None,
+    };
+    let call = |to: SymbolId, value: u32, unwind| Inst::Call {
+        callee: Callee::Symbol(to),
+        signature: 0,
+        args: List {
+            start: value,
+            len: 1,
+        },
+        results: List::default(),
+        unwind,
+    };
+    let block = |insts, terminator, pad| Block {
+        insts,
+        terminator,
+        pad,
+        cold: pad.is_some(),
+    };
+    let pad = |kind, entry, outer| Pad { kind, entry, outer };
+    let done = Terminator::Return(List::default());
+    let function = Function {
+        signature: 0,
+        features: Features::default(),
+        params: vec![0],
+        regs: vec![Type::I64],
+        slots: Vec::new(),
+        blocks: vec![
+            block(
+                0..0,
+                Terminator::Switch {
+                    value: 0,
+                    cases: List { start: 0, len: 4 },
+                    otherwise: 5,
+                },
+                None,
+            ),
+            block(0..1, done, None),
+            block(1..2, done, None),
+            block(2..3, done, None),
+            block(3..4, done, None),
+            block(0..0, done, None),
+            block(4..5, Terminator::Unreachable, Some(0)),
+            block(5..7, Terminator::Resume, Some(1)),
+            block(7..8, Terminator::Resume, Some(2)),
+        ],
+        pads: vec![
+            pad(PadKind::Terminate, 6, None),
+            pad(PadKind::Cleanup, 7, None),
+            pad(PadKind::Cleanup, 8, Some(0)),
+        ],
+        insts: vec![
+            call(1, 0, Some(0)),
+            call(1, 0, Some(1)),
+            call(1, 0, Some(2)),
+            call(1, 0, None),
+            call(3, 7, None),
+            call(2, 1, None),
+            call(1, 0, Some(0)),
+            call(2, 2, None),
+        ],
+        values: (0..8).map(Value::Bits).collect(),
+        cases: (0..4).map(|it| (it, it as BlockId + 1)).collect(),
+        bytes: Vec::new(),
+        signatures: vec![signature],
+        asms: Vec::new(),
+        frame: FrameUse::Normal,
+    };
+    function.check().unwrap();
+    let mut unit = Unit::new(*target);
+    for name in ["rushc_case", "rushc_throw", "rushc_mark", "rushc_stop"] {
+        unit.symbol(name, Linkage::Global, SymbolKind::Function);
+    }
+    unit.function(0, compile(&function).unwrap(), None);
+    let output = link_and_run(name, &unit.finish(), include_str!("terminate.txt"));
+    String::from_utf8(output).unwrap()
 }

@@ -667,6 +667,7 @@ pub enum Helper {
     ResumeUnwind,
     TlsIndex,
     TlsAddress,
+    Catch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -707,7 +708,7 @@ pub struct Compiled {
 }
 
 impl Helper {
-    pub const ALL: [Helper; 21] = [
+    pub const ALL: [Helper; 22] = [
         Helper::CopyMemory,
         Helper::FillMemory,
         Helper::ProbeStack,
@@ -729,6 +730,7 @@ impl Helper {
         Helper::ResumeUnwind,
         Helper::TlsIndex,
         Helper::TlsAddress,
+        Helper::Catch,
     ];
 }
 

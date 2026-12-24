@@ -179,9 +179,11 @@ impl Allocator {
                 if function.pads.is_empty() {
                     continue;
                 }
-                for inst in &function.insts[function.blocks[block as usize].range()] {
-                    if let Some(pad) = function.unwind(inst) {
-                        self.reach(function, pad, &mut roots);
+                if !funclets || function.blocks[block as usize].pad.is_none() {
+                    for inst in &function.insts[function.blocks[block as usize].range()] {
+                        if let Some(pad) = function.unwind(inst) {
+                            self.reach(function, pad, &mut roots);
+                        }
                     }
                 }
                 if let Terminator::Resume = function.blocks[block as usize].terminator

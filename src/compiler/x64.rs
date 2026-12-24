@@ -9,6 +9,7 @@ mod float;
 mod integer;
 mod memory;
 mod table;
+pub mod unwind;
 
 use super::object::{Reloc, RelocKind, SymbolId};
 use table::*;

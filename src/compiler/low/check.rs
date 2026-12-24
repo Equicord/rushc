@@ -43,16 +43,12 @@ impl Function {
             let mut result = Ok(());
             self.successors(id as BlockId, |to| {
                 let target = self.blocks.get(to as usize);
-                let entry = block
-                    .pad
-                    .is_none_or(|pad| to != self.pads[pad as usize].entry);
+
                 if to == 0
                     || target.is_none_or(|it| it.pad != block.pad)
                         && !matches!(block.terminator, Terminator::Resume)
                 {
                     result = Err(format!("b{id} cannot jump to b{to}"));
-                } else if !entry {
-                    result = Err(format!("b{id} jumps to the entry of its own pad"));
                 }
             });
             result?;

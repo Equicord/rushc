@@ -1,5 +1,6 @@
 use super::low::{Compiled, Helper, PieceKind, Reference, Referent, Target};
 use super::object::*;
+use super::{unwind, x64};
 
 #[derive(Debug)]
 pub struct Unit {
@@ -7,6 +8,7 @@ pub struct Unit {
     merged: bool,
     shared: Vec<(&'static str, SectionId)>,
     helpers: Vec<(Helper, SymbolId)>,
+    common: [Option<u32>; 2],
 }
 
 struct Contents {
@@ -28,6 +30,7 @@ impl Unit {
             merged: target.os == Os::MacOs,
             shared: Vec::new(),
             helpers: Vec::new(),
+            common: [None; 2],
         }
     }
 
@@ -56,21 +59,42 @@ impl Unit {
 
     pub fn function(&mut self, symbol: SymbolId, compiled: Compiled, group: Option<Group>) {
         let windows = self.object.os == Os::Windows;
+        let code_symbol =
+            if windows || self.object.symbols[symbol as usize].linkage == Linkage::Local {
+                symbol
+            } else {
+                let name = format!(".L{}", self.object.symbols.len());
+                self.add_symbol(name, Linkage::Local, SymbolKind::Function)
+            };
         let first = self.object.symbols.len() as SymbolId;
         for at in 1..compiled.pieces.len() as u32 {
-            let name = format!(".L{}", first + at);
-            self.add_symbol(name, Linkage::Local, SymbolKind::Data);
+            if compiled.pieces[at as usize].kind != PieceKind::UnwindIndex {
+                let name = format!(".L{}", first + at);
+                self.add_symbol(name, Linkage::Local, SymbolKind::Data);
+            }
         }
+        let handled = compiled
+            .pieces
+            .iter()
+            .any(|it| it.kind == PieceKind::UnwindInfo);
         let mut code = 0;
         for (at, piece) in (0..).zip(compiled.pieces) {
-            let id = if at == 0 { symbol } else { first + at - 1 };
+            let id = match piece.kind {
+                PieceKind::UnwindIndex => None,
+                PieceKind::Code => Some(symbol),
+                _ => Some(first + at - 1),
+            };
             let relocs = self.relocs(&piece.references, |piece| {
                 if piece == 0 {
-                    symbol
+                    code_symbol
                 } else {
                     first + piece - 1
                 }
             });
+            if piece.kind == PieceKind::UnwindIndex && !windows {
+                self.frame_entry(piece.data, relocs, handled);
+                continue;
+            }
             let (kind, name) = match (piece.kind, self.object.os) {
                 (PieceKind::Code, _) => (SectionKind::Code, None),
                 (PieceKind::ReadOnly, _) => (SectionKind::ReadOnly, None),
@@ -81,15 +105,13 @@ impl Unit {
                 (PieceKind::UnwindInfo, Os::MacOs) => {
                     (SectionKind::ReadOnly, Some("__TEXT,__gcc_except_tab"))
                 }
-                (PieceKind::UnwindIndex, Os::Windows) => (SectionKind::Unwind, Some(".pdata")),
-                (PieceKind::UnwindIndex, Os::Linux) => (SectionKind::Unwind, Some(".eh_frame")),
-                (PieceKind::UnwindIndex, Os::MacOs) => {
-                    (SectionKind::Unwind, Some("__TEXT,__eh_frame"))
-                }
+                (PieceKind::UnwindIndex, _) => (SectionKind::Unwind, Some(".pdata")),
             };
             let group = if at == 0 {
                 group
-            } else if windows || matches!(group, Some(Group::Any(_))) {
+            } else if windows && (group.is_some() || !self.merged)
+                || matches!(group, Some(Group::Any(_)))
+            {
                 Some(Group::With(code))
             } else {
                 None
@@ -100,11 +122,70 @@ impl Unit {
                 data: piece.data,
                 relocs,
             };
-            self.place(id, name, contents, group);
+            let size = contents.data.len() as u64;
+            let place = self.place(id, name, contents, group);
             if at == 0 {
-                code = self.object.symbols[id as usize].place.map_or(0, |it| it.0);
+                code = place.0;
+                let own = &mut self.object.symbols[code_symbol as usize];
+                own.place = Some(place);
+                own.size = size;
             }
         }
+    }
+
+    fn frame_entry(&mut self, data: Vec<u8>, relocs: Vec<Reloc>, handled: bool) {
+        let common = match self.common[handled as usize] {
+            Some(at) => at,
+            None => {
+                let Object { arch, os, .. } = self.object;
+                let personality = handled.then(|| self.helper(Helper::Personality));
+                let reloc = personality.map(|symbol| Reloc {
+                    at: 11,
+                    kind: if os == Os::MacOs {
+                        RelocKind::GotLoad32
+                    } else {
+                        RelocKind::Relative32
+                    },
+                    symbol,
+                    addend: 0,
+                });
+                let data = unwind::common_entry(arch, os, handled);
+                let at = self.frame_record(data, reloc.into_iter().collect(), None);
+                self.common[handled as usize] = Some(at);
+                at
+            }
+        };
+        self.frame_record(data, relocs, Some(common));
+    }
+
+    fn frame_record(&mut self, data: Vec<u8>, relocs: Vec<Reloc>, common: Option<u32>) -> u32 {
+        let name = if self.object.os == Os::MacOs {
+            "__TEXT,__eh_frame"
+        } else {
+            ".eh_frame"
+        };
+        let known = self.shared.iter().find(|it| it.0 == name);
+        let start = known.map_or(0, |it| self.object.sections[it.1 as usize].size() as u32);
+        let size = (data.len() + 8).next_multiple_of(8);
+        let mut record = Vec::with_capacity(size);
+        put32(
+            &mut record,
+            &[size as u32 - 4, common.map_or(0, |it| start + 4 - it)],
+        );
+        record.extend_from_slice(&data);
+        record.resize(size, 0);
+        let relocs = relocs.into_iter().map(|reloc| Reloc {
+            at: reloc.at + 8,
+            ..reloc
+        });
+        let contents = Contents {
+            kind: SectionKind::Unwind,
+            align: 8,
+            data: record,
+            relocs: relocs.collect(),
+        };
+        self.place(None, Some(name), contents, None);
+        start
     }
 
     pub fn data(
@@ -123,7 +204,7 @@ impl Unit {
             data: bytes,
             relocs,
         };
-        self.place(symbol, None, contents, group);
+        self.place(Some(symbol), None, contents, group);
     }
 
     pub fn finish(self) -> Object {
@@ -162,7 +243,8 @@ impl Unit {
         if let Some(known) = self.helpers.iter().find(|it| it.0 == helper) {
             return known.1;
         }
-        let windows = self.object.os == Os::Windows;
+        let os = self.object.os;
+        let windows = os == Os::Windows;
         let name = match helper {
             Helper::CopyMemory => "memcpy",
             Helper::FillMemory => "memset",
@@ -181,13 +263,15 @@ impl Unit {
             Helper::SingleToHalf => "__truncsfhf2",
             Helper::DoubleToHalf => "__truncdfhf2",
             Helper::Personality if windows => "__CxxFrameHandler3",
+            Helper::Personality if os == Os::Linux => "DW.ref.rust_eh_personality",
             Helper::Personality => "rust_eh_personality",
             Helper::ThrowInfo => "__rust_panic_type_info",
             Helper::ResumeUnwind => "_Unwind_Resume",
             Helper::TlsIndex => "_tls_index",
             Helper::TlsAddress => "__tls_get_addr",
+            Helper::Catch => "__rust_try",
         };
-        let name = if self.object.os == Os::MacOs {
+        let name = if os == Os::MacOs {
             format!("_{name}")
         } else {
             name.to_string()
@@ -197,26 +281,64 @@ impl Unit {
             .symbols
             .iter()
             .position(|it| it.linkage != Linkage::Local && it.name == name);
-        let kind = if helper == Helper::TlsIndex {
-            SymbolKind::Data
-        } else {
-            SymbolKind::Function
-        };
+        let known = known.filter(|_| helper != Helper::Catch);
         let id = match known {
             Some(id) => id as SymbolId,
-            None => self.add_symbol(name, Linkage::Global, kind),
+            None => self.add_symbol(name, Linkage::Global, SymbolKind::Function),
         };
         self.helpers.push((helper, id));
+        match helper {
+            Helper::TlsIndex => self.object.symbols[id as usize].kind = SymbolKind::Data,
+            Helper::Personality if os == Os::Linux => {
+                let personality = "rust_eh_personality".to_string();
+                let to = self.add_symbol(personality, Linkage::Global, SymbolKind::Function);
+                let pointer = &mut self.object.symbols[id as usize];
+                pointer.kind = SymbolKind::Data;
+                pointer.linkage = Linkage::Hidden;
+                let reference = Reference {
+                    at: 0,
+                    kind: RelocKind::Absolute64,
+                    to: Referent::Symbol(to),
+                    addend: 0,
+                };
+                let group = Some(Group::Any(id));
+                self.data(id, SectionKind::Data, 8, vec![0; 8], &[reference], group);
+            }
+            Helper::ThrowInfo => {
+                let table = "??_7type_info@@6B@".to_string();
+                let to = self.add_symbol(table, Linkage::Global, SymbolKind::Data);
+                let reference = Reference {
+                    at: 0,
+                    kind: RelocKind::Absolute64,
+                    to: Referent::Symbol(to),
+                    addend: 0,
+                };
+                self.object.symbols[id as usize].kind = SymbolKind::Data;
+                let mut bytes = vec![0; 16];
+                bytes.extend_from_slice(b"rust_panic\0\0\0\0\0\0");
+                let group = Some(Group::Any(id));
+                self.data(id, SectionKind::Data, 8, bytes, &[reference], group);
+            }
+            Helper::Catch => {
+                self.object.symbols[id as usize].linkage = Linkage::Local;
+                let compiled = match self.object.arch {
+                    Arch::X64 => x64::unwind::catcher(os),
+                    Arch::Arm64 => unimplemented!("catching panics on arm64"),
+                };
+                self.function(id, compiled, None);
+            }
+            _ => {}
+        }
         id
     }
 
     fn place(
         &mut self,
-        symbol: SymbolId,
+        symbol: Option<SymbolId>,
         name: Option<&'static str>,
         contents: Contents,
         group: Option<Group>,
-    ) {
+    ) -> (SectionId, u64) {
         let Contents {
             kind,
             align,
@@ -250,19 +372,20 @@ impl Unit {
         });
         let zeroed = matches!(kind, SectionKind::Zeroed | SectionKind::ThreadZeroed);
         let size = data.len() as u64;
-        let one = name == ".eh_frame" || self.merged && group.is_none();
+        let one = symbol.is_none() && os != Os::Windows || self.merged && group.is_none();
         let known = self.shared.iter().find(|it| one && it.0 == name);
         let id = match known {
             Some(known) => known.1,
             None => {
                 let own = match group {
-                    None if os == Os::Windows && !one => Some(Group::Only(symbol)),
+                    None if os == Os::Windows && !one => symbol.map(Group::Only),
                     group => group,
                 };
-                let name = if os == Os::Linux && !one {
-                    format!("{name}.{}", self.object.symbols[symbol as usize].name)
-                } else {
-                    name.to_string()
+                let name = match symbol {
+                    Some(symbol) if os == Os::Linux && !one => {
+                        format!("{name}.{}", self.object.symbols[symbol as usize].name)
+                    }
+                    _ => name.to_string(),
                 };
                 self.object.sections.push(Section {
                     name,
@@ -297,8 +420,11 @@ impl Unit {
             });
             section.relocs.extend(moved);
         }
-        let symbol = &mut self.object.symbols[symbol as usize];
-        symbol.place = Some((id, start));
-        symbol.size = size;
+        if let Some(symbol) = symbol {
+            let symbol = &mut self.object.symbols[symbol as usize];
+            symbol.place = Some((id, start));
+            symbol.size = size;
+        }
+        (id, start)
     }
 }

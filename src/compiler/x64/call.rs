@@ -187,35 +187,21 @@ pub fn calls_helper(function: &Function, inst: &Inst, features: Features) -> boo
             ) && !features.has(SSE4_1)
         }
         Inst::MulAdd { out, .. } => !features.has(FMA) && function.regs[out as usize] != Type::F16,
+        Inst::Catch { .. } => true,
         _ => false,
     }
 }
 
 pub struct X64Rules<'a> {
-    os: Os,
-    abi: Abi,
-    features: Features,
-    layouts: &'a [Layout],
-    places: &'a [ArgPlace],
+    pub os: Os,
+    pub abi: Abi,
+    pub features: Features,
+    pub layouts: &'a [Layout],
+    pub places: &'a [ArgPlace],
+    pub framed: bool,
 }
 
-impl<'a> X64Rules<'a> {
-    pub fn new(
-        os: Os,
-        abi: Abi,
-        features: Features,
-        layouts: &'a [Layout],
-        places: &'a [ArgPlace],
-    ) -> Self {
-        X64Rules {
-            os,
-            abi,
-            features,
-            layouts,
-            places,
-        }
-    }
-
+impl X64Rules<'_> {
     fn hint(&self, range: &Range<usize>, values: &[Value], hints: &mut [u8]) {
         for (place, value) in self.places[range.clone()].iter().zip(values) {
             if let (ArgPlace::Reg(register) | ArgPlace::Twice(register, _), Value::Reg(reg)) =
@@ -316,6 +302,22 @@ impl Rules for X64Rules<'_> {
                 early: 1 << RCX | 1 << RDX | 1 << RBX,
                 ..Clobbers::default()
             },
+            Inst::Catch {
+                out,
+                body,
+                data,
+                handler,
+            } => {
+                let abi = Abi::of(Convention::C, self.os);
+                hint(Value::Reg(out), RAX);
+                for (reg, &register) in [body, data, handler]
+                    .into_iter()
+                    .zip(abi.param_registers(self.os).0)
+                {
+                    hint(Value::Reg(reg), register);
+                }
+                destroyed(abi)
+            }
             _ if calls_helper(function, inst, self.features) => {
                 destroyed(Abi::of(Convention::C, self.os))
             }
@@ -345,6 +347,7 @@ impl Rules for X64Rules<'_> {
     fn choices(&self, ty: Type) -> &[u8] {
         const V: u8 = VECTOR;
         match (ty.is_int(), self.os) {
+            (true, _) if self.framed => &[RCX, RDX, 8, 9, 10, RBX, RSI, RDI, 14, 15, 12, 13],
             (true, Os::Windows) => &[RCX, RDX, 8, 9, 10, RBX, RSI, RDI, 14, 15, 12, 13, RBP],
             (true, _) => &[RCX, RSI, RDI, RDX, 8, 9, 10, RBX, 14, 15, 12, 13, RBP],
             (false, Os::Windows) => &[
@@ -432,7 +435,7 @@ impl Emitter<'_> {
         }
     }
 
-    pub fn call(&mut self, callee: Callee, signature: SignatureId, args: List, results: List) {
+    pub fn call(&mut self, callee: Callee, signature: SignatureId, args: List) {
         let function = self.function;
         let layout = self.s.layouts[signature as usize].clone();
         let params = &function.signatures[signature as usize].params;
@@ -489,6 +492,11 @@ impl Emitter<'_> {
             Callee::Symbol(symbol) => self.s.asm.call(symbol),
             _ => self.s.asm.sized(4, 0xff, 2, target, 0),
         }
+    }
+
+    pub fn collect(&mut self, signature: SignatureId, results: List) {
+        let function = self.function;
+        let layout = self.s.layouts[signature as usize].clone();
         self.s.moves.clear();
         let types = &function.signatures[signature as usize].results;
         for (at, value) in function.values[results.range()].iter().enumerate() {
@@ -498,6 +506,27 @@ impl Emitter<'_> {
                 self.deliver(From::Reg(register), reg, types[at].ty);
             }
         }
+        self.shuffle();
+    }
+
+    pub fn catch(&mut self, out: Reg, args: [Reg; 3]) {
+        self.s.moves.clear();
+        let registers = Abi::of(Convention::C, self.os).param_registers(self.os).0;
+        for (reg, &register) in args.into_iter().zip(registers) {
+            let from = self.origin(Value::Reg(reg));
+            self.s.moves.push(Move {
+                from,
+                to: Rm::Reg(register),
+                ty: Type::I64,
+                extend: Extend::None,
+            });
+        }
+        self.shuffle();
+        let catch = self.helper(Helper::Catch);
+        self.s.asm.call(catch);
+        self.called(None);
+        self.s.moves.clear();
+        self.deliver(From::Reg(RAX), out, Type::I32);
         self.shuffle();
     }
 
