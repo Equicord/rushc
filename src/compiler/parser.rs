@@ -1266,7 +1266,7 @@ impl<'a> Parser<'a> {
     }
 
     fn binary(&mut self, min: u8, mode: Mode) -> Parse<Expr> {
-        let left = self.unary(mode)?;
+        let left = self.unary_operand(mode)?;
         if mode.statement && block_like(&left) {
             return Ok(left);
         }
@@ -2733,6 +2733,7 @@ mod tests {
             ExprKind::Range(a, b, _) => format!("({}..{})", o(a), o(b)),
             ExprKind::Ref(_, a) => format!("(& {})", s(a)),
             ExprKind::Paren(a) => s(a),
+            ExprKind::Attributed(_, a) => format!("(# {})", s(a)),
             ExprKind::Field(a, name) => format!("{}.{}", s(a), names.text(name.text)),
             ExprKind::Try(a) => format!("{}?", s(a)),
             ExprKind::Call(a, _) => format!("{}()", s(a)),
@@ -2754,6 +2755,7 @@ mod tests {
         let mut names = Interner::new();
         for (text, expected) in [
             ("a + b * c - d", "(Sub (Add a (Mul b c)) d)"),
+            ("a | #[b] c * d", "(BitOr a (Mul (# c) d))"),
             ("-a.b()? as u8 <= c", "(Le (as (Neg a.b()?)) c)"),
             ("a || b && c == d | e", "(Or a (And b (Eq c (BitOr d e))))"),
             ("a = b = c", "(= a (= b c))"),

@@ -43,7 +43,14 @@ words! {
     EXPR "expr" EXPR_2021 "expr_2021" TY "ty" PAT "pat" PAT_PARAM "pat_param" PATH "path" ITEM "item"
     STMT "stmt" BLOCK "block" META "meta" VIS "vis" LITERAL "literal" IDENT "ident"
     LIFETIME "lifetime" TT "tt" DOC "doc" COUNT "count" IGNORE "ignore" INDEX "index" LEN "len"
-    CONCAT "concat" EMPTY ""
+    CONCAT "concat" CFG "cfg" CFG_ATTR "cfg_attr" ALL "all" ANY "any" NOT "not" VERSION "version"
+    TARGET "target" TEST "test" BENCH "bench" MACRO_USE "macro_use" MACRO_EXPORT "macro_export"
+    PRELUDE "prelude" PRELUDE_IMPORT "prelude_import" NO_CORE "no_core" NO_STD "no_std"
+    CORE "core" STD "std" RUSTC_BUILTIN_MACRO "rustc_builtin_macro" CFG_SELECT "cfg_select"
+    COMPILE_ERROR "compile_error" INCLUDE "include" GLOBAL_ASM "global_asm" BOOL "bool"
+    CHAR "char" F16 "f16" F32 "f32" F64 "f64" F128 "f128" I8 "i8" I16 "i16" I32 "i32" I64 "i64"
+    I128 "i128" ISIZE "isize" STR "str" U8 "u8" U16 "u16" U32 "u32" U64 "u64" U128 "u128"
+    USIZE "usize" EMPTY ""
 }
 
 impl Symbol {
@@ -55,6 +62,12 @@ impl Symbol {
 pub struct Interner {
     ids: HashMap<Box<str>, Symbol>,
     texts: Vec<Box<str>>,
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Interner {
