@@ -1,0 +1,16 @@
+[package]
+name = "rushc"
+version = "0.1.0"
+edition = "2024"
+description = "Recompile Until Something Happens: fast rebuilds with the real rustc"
+license = "GPL-3.0-only"
+repository = "https://github.com/Equicord/rushc"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
