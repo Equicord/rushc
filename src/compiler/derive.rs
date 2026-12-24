@@ -220,7 +220,16 @@ pub fn derive(
         at,
         output: Vec::new(),
     };
+    let pattern = kind == word::PROC_MACRO;
+    let root = if pattern {
+        "::bytemuck"
+    } else {
+        "__derive_crate"
+    };
     let (traits, needs): (&[&str], &str) = match kind {
+        word::PROC_MACRO if is_struct && !is_union => {
+            (&["Zeroable", "AnyBitPattern"], "AnyBitPattern")
+        }
         word::CLONE_TRAIT if is_union => (&["clone::TrivialClone", "clone::Clone"], "marker::Copy"),
         word::CLONE_TRAIT if with_copy && plain => {
             (&["clone::TrivialClone", "clone::Clone"], "clone::Clone")
@@ -244,7 +253,11 @@ pub fn derive(
     for name in traits {
         writer.text("#[automatically_derived]")?;
         let trivial = *name == "clone::TrivialClone";
-        writer.text(if trivial { "unsafe impl" } else { "impl" })?;
+        writer.text(if trivial || pattern {
+            "unsafe impl"
+        } else {
+            "impl"
+        })?;
         writer.text("<")?;
         for param in &generics.params {
             if matches!(param.kind, GenericKind::Const(..)) {
@@ -270,7 +283,7 @@ pub fn derive(
                 GenericKind::Type(..) => {
                     writer.text(":")?;
                     if !needs.is_empty() {
-                        writer.text(&format!("__derive_crate::{needs} +"))?;
+                        writer.text(&format!("{root}::{needs} +"))?;
                     }
                     writer.copy(param.span);
                 }
@@ -281,7 +294,7 @@ pub fn derive(
             }
             writer.text(",")?;
         }
-        writer.text(&format!("> __derive_crate::{name} for"))?;
+        writer.text(&format!("> {root}::{name} for"))?;
         writer.name(item.name);
         writer.text("<")?;
         for param in &generics.params {
@@ -306,6 +319,11 @@ pub fn derive(
         }
         if !needs.is_empty() && !is_union {
             for (_, ty) in shapes.iter().flat_map(|shape| &shape.fields) {
+                if pattern {
+                    writer.copy(*ty);
+                    writer.text(": ::bytemuck::AnyBitPattern,")?;
+                    continue;
+                }
                 let tokens = &source[ty.start as usize..ty.end as usize];
                 let projects = tokens.windows(3).enumerate().any(|(index, three)| {
                     generics.params.iter().any(|param| {

@@ -328,15 +328,15 @@ impl<'t> Builder<'_, '_, 't> {
             PatKind::Slice(before, middle, after) => {
                 let (element, count) = match ty.kind() {
                     TyKind::Slice(element) => (*element, None),
-                    TyKind::Array(element, count) => match count.as_bits() {
-                        Some(count) => (*element, Some(count as u64)),
-                        None => {
-                            return self.problem_at(span, "the length of this array isn't known");
-                        }
-                    },
+                    TyKind::Array(element, count) => (*element, count.as_bits().map(|n| n as u64)),
                     _ => return self.problem_at(span, "this pattern isn't on an array"),
                 };
                 let (first, last) = (before.len() as u64, after.len() as u64);
+                if count
+                    .is_some_and(|n| n < first + last || (middle.is_none() && n != first + last))
+                {
+                    return self.problem_at(span, "array length does not match the pattern");
+                }
                 for (index, sub) in before.iter().enumerate() {
                     let mut place = spot.clone();
                     place.ty = element;
@@ -438,10 +438,29 @@ impl<'t> Builder<'_, '_, 't> {
             && *inner == Ty::STR()
         {
             spot = self.deref(spot);
-        } else if matches!(
-            constant.ty.kind(),
-            TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Tuple(_) | TyKind::Array(..)
-        ) {
+        } else if let TyKind::Adt(adt, _) = *constant.ty.kind()
+            && let Literal::Body(Source::Item(item), _) = constant.kind
+            && let Some(body) = self.solver.types.session.body(item)
+            && let ExprKind::Call(ctor, fields) = &body.tree.exprs[body.value as usize].kind
+            && let ExprKind::Path(path) = &body.tree.exprs[*ctor as usize].kind
+            && path.target == super::hir::Target::Def(super::resolve::Res::Ctor(adt))
+            && self.solver.fields(adt)[0].len() == fields.len()
+            && fields
+                .iter()
+                .all(|&id| matches!(body.tree.exprs[id as usize].kind, ExprKind::Lit(_)))
+        {
+            for (i, &id) in fields.iter().enumerate() {
+                let ExprKind::Lit(lit) = &body.tree.exprs[id as usize].kind else {
+                    unreachable!()
+                };
+                let mut field = spot.clone();
+                field.ty = self.field_ty(constant.ty, 0, i as u32);
+                field.parts.push(Part::Field(i as u32, field.ty));
+                let value = self.literal(lit, field.ty, false);
+                self.flatten_constant(value, field, flat);
+            }
+            return;
+        } else if matches!(constant.ty.kind(), TyKind::Tuple(_) | TyKind::Array(..)) {
             let ty = self.solver.types.show(constant.ty, &[]);
             self.problem(format!(
                 "a constant pattern of type {ty} isn't supported yet"
@@ -692,13 +711,21 @@ impl<'t> Builder<'_, '_, 't> {
             }
             Test::Never => return self.end(End::Unreachable),
             Test::Bool => Operand::Copy(place),
-            Test::Equal(expected) if ty == Ty::STR() => {
+            Test::Equal(expected)
+                if ty == Ty::STR() || matches!(ty.kind(), TyKind::Adt(..) | TyKind::Ref(..)) =>
+            {
                 let text = Ty::reference(ty, false);
                 let actual = self.hold(text, Value::Ref(Borrow::Shared, place));
                 let method = self.index.ops["eq"].1;
                 let func = fn_constant(method, Args::of_types([ty, ty]));
                 let result = Place::var(self.new_var(Ty::BOOL()));
-                let args = vec![Operand::Move(actual), constant(expected)];
+                let rhs = if ty == Ty::STR() {
+                    constant(expected)
+                } else {
+                    let value = self.hold(ty, Value::Use(constant(expected)));
+                    Operand::Move(self.hold(text, Value::Ref(Borrow::Shared, value)))
+                };
+                let args = vec![Operand::Move(actual), rhs];
                 self.call(&result, func, args, false);
                 Operand::Move(result)
             }

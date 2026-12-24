@@ -10,6 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod workspace;
+pub use workspace::record;
+
 pub fn diagnostics(session: &Session) -> Result<(), String> {
     if let Some(error) = session.problems.first() {
         return Err(format!("{}: {}", session.location(error.at), error.message));
@@ -22,6 +25,13 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "invalid argument"))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "--manifest-path") {
+        args.next();
+        let manifest = args.next().ok_or("missing manifest path")?;
+        let (target, _, cfg, host) = configuration(&Options::default(), true)?;
+        return workspace::compile(manifest.into(), args.collect(), target, cfg, host);
+    }
     let mut options = Options::parse(args)?;
     options.no_std = true;
     let link = match options.emit.as_slice() {
@@ -44,6 +54,64 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
     {
         return Err("native expects a standalone Rust file with --emit=obj or --emit=link".into());
     }
+    let (target, sysroot, cfg, _) = configuration(&options, link)?;
+    let os = target.os;
+    let dest = options.output.take().unwrap_or_else(|| {
+        let file = if link {
+            format!("{}{}", options.name, std::env::consts::EXE_SUFFIX)
+        } else {
+            format!(
+                "{}.{}",
+                options.name,
+                if os == Os::Windows { "obj" } else { "o" }
+            )
+        };
+        options.out_dir.clone().unwrap_or_default().join(file)
+    });
+    if dest.is_dir() {
+        return Err(format!("{} is a directory", dest.display()));
+    }
+    if dest.exists() && fs::canonicalize(&dest).ok() == fs::canonicalize(&options.root).ok() {
+        return Err("the output would overwrite the input".into());
+    }
+    let core = Options {
+        name: "core".into(),
+        root: sysroot.join("lib/rustlib/src/rust/library/core/src/lib.rs"),
+        edition: 2024,
+        ..Options::default()
+    };
+    if !core.root.is_file() {
+        return Err(format!(
+            "missing {}, install rust-src for this toolchain",
+            core.root.display()
+        ));
+    }
+    let bytes = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut session = Session::new();
+            let core = session.load(&core, &cfg, &[]);
+            diagnostics(&session)?;
+            let krate = session.load(&options, &cfg, &[("core".into(), core, true)]);
+            diagnostics(&session)?;
+            let mut program = Program::new(Solver::new(&mut session), krate);
+            program.checked.insert(krate);
+            codegen::generate(&mut program, target, link)
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "internal error compiling native code")??;
+    if !link {
+        fs::write(&dest, bytes.bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+        return Ok(true);
+    }
+    link_object(bytes, dest, false, &[])
+}
+
+fn configuration(
+    options: &Options,
+    link: bool,
+) -> Result<(Target, PathBuf, Vec<String>, String), String> {
     let mut query = Command::new("rustc");
     query.env("RUSTC_BOOTSTRAP", "1");
     query.args([
@@ -95,86 +163,79 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
         Some("macos") => Os::MacOs,
         _ => return Err("native supports Windows, Linux and macOS".into()),
     };
-    let dest = options.output.take().unwrap_or_else(|| {
-        let file = if link {
-            format!("{}{}", options.name, std::env::consts::EXE_SUFFIX)
-        } else {
-            format!(
-                "{}.{}",
-                options.name,
-                if os == Os::Windows { "obj" } else { "o" }
-            )
-        };
-        options.out_dir.clone().unwrap_or_default().join(file)
-    });
-    if dest.is_dir() {
-        return Err(format!("{} is a directory", dest.display()));
-    }
-    if dest.exists() && fs::canonicalize(&dest).ok() == fs::canonicalize(&options.root).ok() {
-        return Err("the output would overwrite the input".into());
-    }
     let target = Target {
         arch: Arch::X64,
         os,
         features: Features::default(),
         shared: false,
     };
-    let core = Options {
-        name: "core".into(),
-        root: sysroot.join("lib/rustlib/src/rust/library/core/src/lib.rs"),
-        edition: 2024,
-        ..Options::default()
-    };
-    if !core.root.is_file() {
-        return Err(format!(
-            "missing {}, install rust-src for this toolchain",
-            core.root.display()
-        ));
-    }
-    let bytes = std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || {
-            let mut session = Session::new();
-            let core = session.load(&core, &cfg, &[]);
-            diagnostics(&session)?;
-            let krate = session.load(&options, &cfg, &[("core".into(), core, true)]);
-            diagnostics(&session)?;
-            if session
-                .assemblies
-                .iter()
-                .any(|asm| session.modules[asm.module as usize].krate == krate)
-            {
-                return Err("global assembly is unsupported in native mode".into());
+    Ok((target, sysroot, cfg, host.into()))
+}
+
+fn link_object(
+    output: codegen::NativeObject,
+    dest: PathBuf,
+    shared: bool,
+    search: &[String],
+) -> Result<bool, String> {
+    let dir = std::env::temp_dir().join(format!("rushc-link-{}", std::process::id()));
+    fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let result = (|| {
+        let object = dir.join("native.o");
+        fs::write(&object, output.bytes).map_err(|e| e.to_string())?;
+        let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| {
+            if cfg!(target_env = "msvc") {
+                "clang".into()
+            } else {
+                "cc".into()
             }
-            let mut program = Program::new(Solver::new(&mut session), krate);
-            program.checked.insert(krate);
-            codegen::generate(&mut program, target, link)
-        })
-        .map_err(|e| e.to_string())?
-        .join()
-        .map_err(|_| "internal error compiling native code")??;
-    if !link {
-        fs::write(&dest, bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
-        return Ok(true);
-    }
-    let object = std::env::temp_dir().join(format!("rushc-{}.o", std::process::id()));
-    let mut file =
-        fs::File::create_new(&object).map_err(|e| format!("{}: {e}", object.display()))?;
-    let written = std::io::Write::write_all(&mut file, &bytes);
-    drop(file);
-    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| {
+        }));
         if cfg!(target_env = "msvc") {
-            "clang".into()
-        } else {
-            "cc".into()
+            cc.args(["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]);
         }
-    }));
-    if cfg!(target_env = "msvc") {
-        cc.args(["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]);
-    }
-    let status = written.and_then(|_| cc.arg(&object).arg("-o").arg(&dest).status());
-    let _ = fs::remove_file(object);
-    status
-        .map(|it| it.success())
-        .map_err(|e| format!("native link failed: {e}"))
+        if shared {
+            cc.arg("-shared");
+        }
+        cc.arg(&object);
+        for path in search {
+            if let Some(path) = path.strip_prefix("native=") {
+                cc.arg("-L").arg(path);
+            }
+        }
+        for name in output.libraries {
+            cc.arg(format!("-l{name}"));
+        }
+        for (i, (dll, names)) in output.imports.into_iter().enumerate() {
+            if dll.contains(['\r', '\n', '"'])
+                || names.iter().any(|name| name.contains(['\r', '\n', '"']))
+            {
+                return Err("invalid DLL import".into());
+            }
+            let def = dir.join(format!("{i}.def"));
+            let lib = dir.join(format!("{i}.lib"));
+            let mut contents = format!("LIBRARY \"{dll}\"\nEXPORTS\n");
+            for name in names {
+                contents.push_str(&format!("\"{name}\"\n"));
+            }
+            fs::write(&def, contents).map_err(|e| e.to_string())?;
+            let status = Command::new("llvm-dlltool")
+                .args(["-m", "i386:x86-64", "-d"])
+                .arg(def)
+                .arg("-l")
+                .arg(&lib)
+                .status()
+                .map_err(|e| format!("llvm-dlltool: {e}"))?;
+            if !status.success() {
+                return Err(format!("cannot create import library for {dll}"));
+            }
+            cc.arg(lib);
+        }
+        cc.arg("-o")
+            .arg(&dest)
+            .status()
+            .map(|it| it.success())
+            .map_err(|e| format!("native link failed: {e}"))
+    })();
+    let _ = fs::remove_dir_all(dir);
+    result
 }

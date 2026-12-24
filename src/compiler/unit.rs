@@ -216,6 +216,52 @@ impl Unit {
         self.object
     }
 
+    pub fn name(&self, symbol: SymbolId) -> &str {
+        &self.object.symbols[symbol as usize].name
+    }
+
+    pub fn assembly(&mut self, asm: super::assembler::Assembly) -> Result<(), String> {
+        if !asm.unwind.is_empty() {
+            return Err("unsupported global assembly unwind directives".into());
+        }
+        let base = self.object.sections.len() as u32;
+        let mut ids = Vec::new();
+        for mut symbol in asm.symbols {
+            if let Some((section, _)) = &mut symbol.place {
+                *section += base;
+            }
+            if let Some(id) = self.object.symbols.iter().position(|s| {
+                s.name == symbol.name
+                    && (symbol.place.is_none()
+                        || s.place.is_none()
+                        || (s.linkage != Linkage::Local && symbol.linkage != Linkage::Local))
+            }) {
+                if symbol.place.is_some() {
+                    if self.object.symbols[id].place.is_some() {
+                        return Err(format!("duplicate assembly symbol {}", symbol.name));
+                    }
+                    self.object.symbols[id] = symbol;
+                }
+                ids.push(id as u32);
+            } else {
+                ids.push(self.object.symbols.len() as u32);
+                self.object.symbols.push(symbol);
+            }
+        }
+        for mut section in asm.sections {
+            for reloc in &mut section.relocs {
+                reloc.symbol = ids[reloc.symbol as usize];
+            }
+            match &mut section.group {
+                Some(Group::Any(id) | Group::Only(id)) => *id = ids[*id as usize],
+                Some(Group::With(section)) => *section += base,
+                None => {}
+            }
+            self.object.sections.push(section);
+        }
+        Ok(())
+    }
+
     fn add_symbol(&mut self, name: String, linkage: Linkage, kind: SymbolKind) -> SymbolId {
         self.object.symbols.push(Symbol {
             name,

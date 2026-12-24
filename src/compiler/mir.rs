@@ -20,6 +20,7 @@ pub enum Source {
     Default(ItemId, u32),
     Discriminant(ItemId, u32),
     Drop(Ty),
+    Constructor(FnItem),
 }
 
 #[derive(Clone, Debug)]

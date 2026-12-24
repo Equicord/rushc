@@ -4,15 +4,15 @@ use super::check::{Index, Typed, check_body, check_signature};
 use super::collect::Origin;
 use super::elaborate;
 use super::hir::SignatureKind;
-use super::layout::Layout;
+use super::layout::{Encoding, Layout, Variants, mask};
 use super::mir::{
     Body, Cast, End, Literal, OneOp, Op, Operand, Part, RETURN, Shape, Source, Stmt, Value,
 };
 use super::resolve::{CrateId, ItemId, Problem};
 use super::solve::{Found, Solver};
 use super::ty::{
-    Arg, Args, Const, ConstDef, ConstKind, Flags, FnItem, Fold, Folder, Map, Set, Ty, TyKind,
-    Value as ConstValue, strip, subst,
+    Arg, Args, Const, ConstDef, ConstKind, Flags, Float, FnItem, Fold, Folder, Map, Set, Ty,
+    TyKind, Value as ConstValue, strip, subst,
 };
 use std::mem::take;
 use std::rc::Rc;
@@ -46,11 +46,33 @@ const UNEVALUATED: Fault = Fault::Missing("constant evaluation");
 enum Local {
     Bits(u128),
     Checked(u128, bool),
-    Variant(ItemId, u32),
+    Aggregate(Const),
     Text(Const),
 }
 
 impl Local {
+    fn length(self, program: &mut Program) -> Result<usize, Fault> {
+        let (Local::Text(value) | Local::Aggregate(value)) = self else {
+            return Err(UNEVALUATED);
+        };
+        match value.kind() {
+            ConstKind::Value(_, ConstValue::Str(bytes)) => Ok(bytes.len()),
+            ConstKind::Value(_, ConstValue::Static(item)) => {
+                let ty = program.solver.types.type_of(*item);
+                let TyKind::Array(_, count) = *ty.kind() else {
+                    return Err(UNEVALUATED);
+                };
+                Ok(program.bits(count)? as usize)
+            }
+            ConstKind::Value(_, ConstValue::Ref(inner))
+                if let ConstKind::Value(_, ConstValue::Tree(_, fields)) = inner.kind() =>
+            {
+                Ok(fields.len())
+            }
+            _ => Err(UNEVALUATED),
+        }
+    }
+
     fn bits(self) -> Result<u128, Fault> {
         match self {
             Local::Bits(bits) => Ok(bits),
@@ -61,7 +83,23 @@ impl Local {
     fn from_const(value: Const) -> Result<Local, Fault> {
         match value.kind() {
             ConstKind::Value(_, ConstValue::Str(_)) => Ok(Local::Text(value)),
+            ConstKind::Value(
+                _,
+                ConstValue::Tree(..)
+                | ConstValue::Ref(_)
+                | ConstValue::Function(..)
+                | ConstValue::Closure(..)
+                | ConstValue::Static(_),
+            ) => Ok(Local::Aggregate(value)),
             _ => value.as_bits().map(Local::Bits).ok_or(UNEVALUATED),
+        }
+    }
+
+    fn constant(self, ty: Ty) -> Result<Const, Fault> {
+        match self {
+            Local::Bits(bits) => Ok(Const::scalar(ty, bits)),
+            Local::Text(value) | Local::Aggregate(value) => Ok(value),
+            Local::Checked(..) => Err(UNEVALUATED),
         }
     }
 }
@@ -71,8 +109,25 @@ fn width(ty: Ty) -> Result<u32, Fault> {
         TyKind::Int(int) => Ok(int.bits()),
         TyKind::Bool => Ok(1),
         TyKind::Char => Ok(32),
+        TyKind::Pattern(inner, _) => width(*inner),
+        TyKind::Ptr(..) | TyKind::Ref(..) | TyKind::FnPtr(_) => Ok(64),
         _ => Err(UNEVALUATED),
     }
+}
+
+pub fn float_to_int(float: Float, bits: u128, int: super::ty::Int) -> Result<u128, Fault> {
+    let value = match float {
+        Float::F32 => f32::from_bits(bits as u32) as f64,
+        Float::F64 => f64::from_bits(bits as u64),
+        _ => return Err(UNEVALUATED),
+    };
+    let mask = u128::MAX >> (128 - int.bits());
+    Ok(if int.signed() {
+        let max = (mask >> 1) as i128;
+        (value as i128).clamp(-max - 1, max) as u128 & mask
+    } else {
+        (value as u128).min(mask)
+    })
 }
 
 fn extend(ty: Ty, bits: u128) -> Result<u128, Fault> {
@@ -86,6 +141,34 @@ fn extend(ty: Ty, bits: u128) -> Result<u128, Fault> {
 }
 
 fn binary(op: Op, ty: Ty, left: u128, right: u128) -> Result<(u128, bool), Fault> {
+    if let TyKind::Float(float) = ty.kind() {
+        macro_rules! calculate {
+            ($ty:ty) => {{
+                let a = <$ty>::from_bits(left as _);
+                let b = <$ty>::from_bits(right as _);
+                let value = match op {
+                    Op::Add => (a + b).to_bits() as u128,
+                    Op::Sub => (a - b).to_bits() as u128,
+                    Op::Mul => (a * b).to_bits() as u128,
+                    Op::Div => (a / b).to_bits() as u128,
+                    Op::Rem => (a % b).to_bits() as u128,
+                    Op::Eq => (a == b) as u128,
+                    Op::Ne => (a != b) as u128,
+                    Op::Lt => (a < b) as u128,
+                    Op::Gt => (a > b) as u128,
+                    Op::Ge => (a >= b) as u128,
+                    Op::Le => (a <= b) as u128,
+                    _ => return Err(UNEVALUATED),
+                };
+                Ok((value, false))
+            }};
+        }
+        return match float {
+            Float::F32 => calculate!(f32),
+            Float::F64 => calculate!(f64),
+            _ => Err(UNEVALUATED),
+        };
+    }
     let bits = width(ty)?;
     let mask = u128::MAX >> (128 - bits);
     let signed = matches!(ty.kind(), TyKind::Int(int) if int.signed());
@@ -270,7 +353,7 @@ impl<'s> Program<'s> {
         self.value(value)?.as_bits().ok_or(Fault::Generic)
     }
 
-    fn value(&mut self, value: Const) -> Result<Const, Fault> {
+    pub fn value(&mut self, value: Const) -> Result<Const, Fault> {
         let ConstKind::Unevaluated(def, args) = value.kind() else {
             return Ok(value);
         };
@@ -285,6 +368,11 @@ impl<'s> Program<'s> {
     }
 
     pub fn evaluate(&mut self, source: Source, args: Args) -> Result<Const, Fault> {
+        let args = if args.has(Flags::PROJECTION) {
+            self.solver.normalize_closed(0, args)
+        } else {
+            args
+        };
         let key = (source, args);
         if let Some(found) = self.values.get(&key) {
             return found.clone();
@@ -296,12 +384,218 @@ impl<'s> Program<'s> {
             },
             _ => key,
         };
-        let body = self.body(source).ok_or(UNEVALUATED)?;
+        let body = self.ready(source).ok_or(UNEVALUATED)?;
         self.values
             .insert(key, Err(Fault::Invalid("recursive constant")));
         let made = self.eval_body(&body, args, &[], 0);
         self.values.insert(key, made.clone());
         made
+    }
+
+    pub fn tag(
+        &mut self,
+        layout: &Layout,
+        item: ItemId,
+        variant: u32,
+    ) -> Result<Option<(u64, u64, u128)>, Fault> {
+        let Variants::Many {
+            tag,
+            offset,
+            encoding,
+            ..
+        } = layout.variants
+        else {
+            return Ok(None);
+        };
+        let bits = match encoding {
+            Encoding::Direct => self.discriminants(item)?[variant as usize],
+            Encoding::Niche {
+                untagged,
+                first,
+                start,
+                ..
+            } => {
+                if variant == untagged {
+                    return Ok(None);
+                }
+                start.wrapping_add((variant - first) as u128)
+            }
+        };
+        Ok(Some((offset, tag.size(), bits & mask(tag.size()))))
+    }
+
+    pub fn zero_valid(&mut self, ty: Ty) -> Result<bool, Fault> {
+        use super::layout::Repr;
+        let ty = self.normal(ty);
+        let layout = self.layout(ty)?;
+        if layout.uninhabited {
+            return Ok(false);
+        }
+        match layout.repr {
+            Repr::Scalar(s) | Repr::Vector(s, _) => return Ok(s.is_valid(0)),
+            Repr::Pair(a, b, _) if !a.is_valid(0) || !b.is_valid(0) => return Ok(false),
+            _ => {}
+        }
+        let fields = match *ty.kind() {
+            TyKind::Array(element, count) => {
+                return Ok(self.bits(count)? == 0 || self.zero_valid(element)?);
+            }
+            TyKind::Tuple(args) => args.types().collect::<Vec<_>>(),
+            TyKind::Adt(item, args)
+                if !matches!(self.solver.types.kind(item), ItemKind::Union(..)) =>
+            {
+                let Some(variant) = self.variant_for_bits(item, &layout, 0)? else {
+                    return Ok(false);
+                };
+                self.solver.fields(item)[variant as usize]
+                    .iter()
+                    .map(|ty| subst(*ty, &args))
+                    .collect()
+            }
+            _ => return Ok(true),
+        };
+        for field in fields {
+            if !self.zero_valid(field)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn variant_for_bits(
+        &mut self,
+        item: ItemId,
+        layout: &Layout,
+        bits: u128,
+    ) -> Result<Option<u32>, Fault> {
+        Ok(match layout.variants {
+            Variants::Single(index) => Some(index),
+            Variants::Empty => None,
+            Variants::Many {
+                offset,
+                tag,
+                encoding,
+                ..
+            } => {
+                let mask = mask(tag.size());
+                let raw = bits
+                    .checked_shr((offset * 8).try_into().unwrap_or(u32::MAX))
+                    .unwrap_or(0)
+                    & mask;
+                match encoding {
+                    Encoding::Direct => self
+                        .discriminants(item)?
+                        .iter()
+                        .position(|v| v & mask == raw)
+                        .map(|n| n as u32),
+                    Encoding::Niche {
+                        untagged,
+                        start,
+                        first,
+                        last,
+                    } => {
+                        let n = raw.wrapping_sub(start) & mask;
+                        Some(if n <= (last - first) as u128 {
+                            first + n as u32
+                        } else {
+                            untagged
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    fn unpack_bits(&mut self, ty: Ty, bits: u128) -> Result<Const, Fault> {
+        let (variant, fields) = match *ty.kind() {
+            TyKind::Adt(item, args) => {
+                let layout = self.layout(ty)?;
+                let variant = self
+                    .variant_for_bits(item, &layout, bits)?
+                    .ok_or(UNEVALUATED)?;
+                let fields = self.solver.fields(item);
+                let fields = fields
+                    .get(variant as usize)
+                    .ok_or(UNEVALUATED)?
+                    .iter()
+                    .map(|ty| self.normal(subst(*ty, &args)))
+                    .collect::<Vec<_>>();
+                (variant, fields)
+            }
+            TyKind::Tuple(args) => (0, args.types().collect()),
+            TyKind::Array(element, count) => {
+                let count = self.bits(count)?;
+                if count > 1 << 20 {
+                    return Err(Fault::TooBig);
+                }
+                (0, vec![element; count as usize])
+            }
+            _ => return Ok(Const::scalar(ty, bits)),
+        };
+        let layout = self.layout(ty)?;
+        let mut values = Vec::with_capacity(fields.len());
+        for (i, field) in fields.into_iter().enumerate() {
+            let size = self.layout(field)?.size;
+            let offset = layout.variant(variant).offset(i as u32);
+            let value = if size == 0 || bits == 0 {
+                0
+            } else if offset + size <= 16 {
+                (bits >> (offset * 8)) & mask(size)
+            } else {
+                return Err(UNEVALUATED);
+            };
+            values.push(self.unpack_bits(field, value)?);
+        }
+        Ok(Const::new(ConstKind::Value(
+            ty,
+            ConstValue::Tree(variant, values.into()),
+        )))
+    }
+
+    fn pack_bits(&mut self, value: Const) -> Result<u128, Fault> {
+        if let Some(bits) = value.as_bits() {
+            return Ok(bits);
+        }
+        let ConstKind::Value(ty, ConstValue::Tree(variant, fields)) = value.kind() else {
+            return Err(UNEVALUATED);
+        };
+        let ty = self.normal(*ty);
+        let layout = self.layout(ty)?;
+        if layout.size > 16 {
+            return Err(UNEVALUATED);
+        }
+        let mut bits = 0;
+        if let TyKind::Adt(item, _) = *ty.kind()
+            && let Some((offset, _, tag)) = self.tag(&layout, item, *variant)?
+        {
+            bits = tag << (offset * 8);
+        }
+        for (index, field) in fields.iter().enumerate() {
+            let offset = layout.variant(*variant).offset(index as u32);
+            if offset < layout.size {
+                bits |= self.pack_bits(*field)? << (offset * 8);
+            }
+        }
+        Ok(bits)
+    }
+
+    fn transmute(&mut self, source: Local, from: Ty, to: Ty) -> Result<Local, Fault> {
+        let from = self.normal(from);
+        let to = self.normal(to);
+        let size = self.layout(from)?.size;
+        if size != self.layout(to)?.size {
+            return Err(UNEVALUATED);
+        }
+        let value = source.constant(from)?;
+        let ConstKind::Value(_, val) = value.kind() else {
+            return Err(UNEVALUATED);
+        };
+        let bits = match val {
+            ConstValue::Scalar(bits) => *bits,
+            ConstValue::Tree(..) => self.pack_bits(value)?,
+            _ => return Local::from_const(Const::new(ConstKind::Value(to, val.clone()))),
+        };
+        Local::from_const(self.unpack_bits(to, bits)?)
     }
 
     fn eval_body(
@@ -325,7 +619,7 @@ impl<'s> Program<'s> {
                 .map(|ty| subst(ty, &args))
                 .ok_or(UNEVALUATED)
         };
-        for _ in 0..body.blocks.len() {
+        for _ in 0..body.blocks.len().max(2097152) {
             let block = &body.blocks[at as usize];
             for (stmt, _) in &block.stmts {
                 let (place, value) = match stmt {
@@ -333,35 +627,199 @@ impl<'s> Program<'s> {
                         locals[*var as usize] = None;
                         continue;
                     }
-                    Stmt::Assign(place, value) if place.parts.is_empty() => (place, value),
-                    _ => return Err(UNEVALUATED),
+                    Stmt::Assign(place, value) => (place, value),
                 };
+                let dest_ty = subst(
+                    place.ty(&self.solver, &body.vars).ok_or(UNEVALUATED)?,
+                    &args,
+                );
                 let result = match value {
                     Value::Use(value) => self.read_const(value, args, &locals)?,
-                    Value::Ref(_, place) if matches!(&place.parts[..], [Part::Deref]) => {
-                        let Some(text @ Local::Text(_)) = locals[place.var as usize] else {
+                    Value::Ref(_, p) | Value::Raw(_, p)
+                        if matches!(&p.parts[..], [Part::Deref]) =>
+                    {
+                        locals[p.var as usize].ok_or(UNEVALUATED)?
+                    }
+                    Value::Ref(_, p) | Value::Raw(_, p) => {
+                        let target = Operand::Copy(p.clone());
+                        let val = self
+                            .read_const(&target, args, &locals)?
+                            .constant(ty(&self.solver, &target)?)?;
+                        if let ConstKind::Value(_, ConstValue::Str(bytes)) = val.kind()
+                            && matches!(dest_ty.kind(), TyKind::Ref(_,t,_)|TyKind::Ptr(t,_) if matches!(t.kind(), TyKind::Str|TyKind::Slice(_)))
+                        {
+                            Local::Text(Const::new(ConstKind::Value(
+                                dest_ty,
+                                ConstValue::Str(bytes.clone()),
+                            )))
+                        } else {
+                            Local::Aggregate(Const::new(ConstKind::Value(
+                                dest_ty,
+                                ConstValue::Ref(val),
+                            )))
+                        }
+                    }
+                    Value::Cast(Cast::Closure, operand, to) => {
+                        let from = ty(&self.solver, operand)?;
+                        let TyKind::Closure(id, params) = *from.kind() else {
                             return Err(UNEVALUATED);
                         };
-                        text
+                        if !self.captures(from).is_empty() {
+                            return Err(UNEVALUATED);
+                        }
+                        Local::Aggregate(Const::new(ConstKind::Value(
+                            subst(*to, &args),
+                            ConstValue::Closure(id, params),
+                        )))
                     }
-                    Value::Make(Shape::Adt(item, variant, ..), fields) if fields.is_empty() => {
-                        Local::Variant(*item, *variant)
-                    }
-                    Value::Discriminant(place) if place.parts.is_empty() => {
-                        let Some(Local::Variant(item, variant)) = locals[place.var as usize] else {
+                    Value::Cast(Cast::Reify, operand, to) => {
+                        let TyKind::FnDef(FnItem::Fn(item), params) =
+                            *ty(&self.solver, operand)?.kind()
+                        else {
                             return Err(UNEVALUATED);
                         };
-                        Local::Bits(self.discriminants(item)?[variant as usize])
+                        let Found::Item(item, params) = self.solver.find_member(item, params)
+                        else {
+                            return Err(UNEVALUATED);
+                        };
+                        Local::Aggregate(Const::new(ConstKind::Value(
+                            subst(*to, &args),
+                            ConstValue::Function(item, params),
+                        )))
+                    }
+                    Value::Cast(Cast::Unsize | Cast::MutToConst | Cast::Unsafe, operand, to) => {
+                        let value = self
+                            .read_const(operand, args, &locals)?
+                            .constant(ty(&self.solver, operand)?)?;
+                        let ConstKind::Value(_, value) = value.kind() else {
+                            return Err(UNEVALUATED);
+                        };
+                        Local::from_const(Const::new(ConstKind::Value(
+                            subst(*to, &args),
+                            value.clone(),
+                        )))?
+                    }
+                    Value::Repeat(operand, count) => {
+                        let count = self.bits(subst(*count, &args))?;
+                        let element = self
+                            .read_const(operand, args, &locals)?
+                            .constant(ty(&self.solver, operand)?)?;
+                        if count > 1 << 20 {
+                            return Err(Fault::TooBig);
+                        }
+                        Local::Aggregate(Const::new(ConstKind::Value(
+                            dest_ty,
+                            ConstValue::Tree(0, vec![element; count as usize].into()),
+                        )))
+                    }
+                    Value::Make(shape, fields) => {
+                        let variant = match shape {
+                            Shape::Adt(_, index, _, _) => *index,
+                            Shape::Tuple | Shape::Array(_) | Shape::Closure(..) => 0,
+                            _ => return Err(UNEVALUATED),
+                        };
+                        let mut parts = Vec::with_capacity(fields.len());
+                        for field in fields {
+                            let value = self.read_const(field, args, &locals)?;
+                            parts.push(value.constant(ty(&self.solver, field)?)?);
+                        }
+                        Local::Aggregate(Const::new(ConstKind::Value(
+                            dest_ty,
+                            ConstValue::Tree(variant, parts.into()),
+                        )))
+                    }
+                    Value::Offset(base, path) => {
+                        let mut current = self.normal(subst(*base, &args));
+                        let mut offset = 0;
+                        for &(variant, field) in path {
+                            offset += self.layout(current)?.variant(variant).offset(field);
+                            current = match *current.kind() {
+                                TyKind::Adt(item, params) => {
+                                    let fields = self.solver.fields(item);
+                                    self.normal(subst(
+                                        fields[variant as usize][field as usize],
+                                        &params,
+                                    ))
+                                }
+                                TyKind::Tuple(params) => params[field as usize].ty(),
+                                _ => return Err(UNEVALUATED),
+                            };
+                        }
+                        Local::Bits(offset as u128)
+                    }
+                    Value::Discriminant(place) | Value::Variant(place) => {
+                        let Local::Aggregate(c) =
+                            self.read_const(&Operand::Copy(place.clone()), args, &locals)?
+                        else {
+                            return Err(UNEVALUATED);
+                        };
+                        let ConstKind::Value(ty, ConstValue::Tree(variant, _)) = c.kind() else {
+                            return Err(UNEVALUATED);
+                        };
+                        let TyKind::Adt(item, _) = ty.kind() else {
+                            return Err(UNEVALUATED);
+                        };
+                        Local::Bits(if matches!(value, Value::Variant(_)) {
+                            *variant as u128
+                        } else {
+                            self.discriminants(*item)?[*variant as usize]
+                        })
+                    }
+                    Value::Cast(Cast::Transmute, value, to) => {
+                        let from = ty(&self.solver, value)?;
+                        let to = subst(*to, &args);
+                        let source = self.read_const(value, args, &locals)?;
+                        self.transmute(source, from, to)?
                     }
                     Value::Cast(Cast::As, value, to) => {
-                        let bits = self.read_const(value, args, &locals)?.bits()?;
-                        let mask = u128::MAX >> (128 - width(subst(*to, &args))?);
-                        Local::Bits(extend(ty(&self.solver, value)?, bits)? & mask)
+                        let from = ty(&self.solver, value)?;
+                        let to = subst(*to, &args);
+                        let source = self.read_const(value, args, &locals)?;
+                        if matches!(to.kind(), TyKind::Ptr(..) | TyKind::FnPtr(_)) {
+                            let value = source.constant(from)?;
+                            let ConstKind::Value(_, val) = value.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            Local::from_const(Const::new(ConstKind::Value(to, val.clone())))?
+                        } else if let TyKind::Float(float) = to.kind() {
+                            let bits = source.bits()?;
+                            let value = match *from.kind() {
+                                TyKind::Float(Float::F32) => f32::from_bits(bits as u32) as f64,
+                                TyKind::Float(Float::F64) => f64::from_bits(bits as u64),
+                                TyKind::Int(i) if i.signed() => extend(from, bits)? as i128 as f64,
+                                TyKind::Int(_) => bits as f64,
+                                _ => return Err(UNEVALUATED),
+                            };
+                            Local::Bits(match float {
+                                Float::F32 => (value as f32).to_bits() as u128,
+                                Float::F64 => value.to_bits() as u128,
+                                _ => return Err(UNEVALUATED),
+                            })
+                        } else if let (TyKind::Float(float), TyKind::Int(int)) =
+                            (from.kind(), to.kind())
+                        {
+                            Local::Bits(float_to_int(*float, source.bits()?, *int)?)
+                        } else {
+                            let mask = u128::MAX >> (128 - width(to)?);
+                            Local::Bits(extend(from, source.bits()?)? & mask)
+                        }
+                    }
+                    Value::Unary(OneOp::Metadata, value) => {
+                        let source = self.read_const(value, args, &locals)?;
+                        Local::Bits(source.length(self)? as u128)
                     }
                     Value::Unary(op, value) => {
                         let bits = self.read_const(value, args, &locals)?.bits()?;
-                        let width = width(ty(&self.solver, value)?)?;
+                        let t = ty(&self.solver, value)?;
+                        let width = if let TyKind::Float(f) = t.kind() {
+                            f.bits()
+                        } else {
+                            width(t)?
+                        };
                         let result = match op {
+                            OneOp::Neg if matches!(t.kind(), TyKind::Float(_)) => {
+                                bits ^ (1 << (width - 1))
+                            }
                             OneOp::Neg => bits.wrapping_neg(),
                             OneOp::Not => !bits,
                             _ => return Err(UNEVALUATED),
@@ -383,20 +841,56 @@ impl<'s> Program<'s> {
                     }
                     _ => return Err(UNEVALUATED),
                 };
-                locals[place.var as usize] = Some(result);
+                let mut parents = Vec::new();
+                let mut current = locals[place.var as usize];
+                for part in &place.parts {
+                    let index = match part {
+                        Part::Index(i) => locals[*i as usize].ok_or(UNEVALUATED)?.bits()? as usize,
+                        Part::At {
+                            offset,
+                            from_end: false,
+                        } => *offset as usize,
+                        Part::Field(i, _) => *i as usize,
+                        _ => return Err(UNEVALUATED),
+                    };
+                    let Some(Local::Aggregate(aggregate)) = current else {
+                        return Err(UNEVALUATED);
+                    };
+                    let ConstKind::Value(t, ConstValue::Tree(variant, fields)) = aggregate.kind()
+                    else {
+                        return Err(UNEVALUATED);
+                    };
+                    current = Some(Local::from_const(*fields.get(index).ok_or(UNEVALUATED)?)?);
+                    parents.push((*t, *variant, fields, index));
+                }
+                let mut value = result;
+                let mut t = dest_ty;
+                for (outer, variant, fields, index) in parents.into_iter().rev() {
+                    let mut updated = fields.clone();
+                    updated[index] = value.constant(t)?;
+                    value = Local::Aggregate(Const::new(ConstKind::Value(
+                        outer,
+                        ConstValue::Tree(variant, updated),
+                    )));
+                    t = outer;
+                }
+                locals[place.var as usize] = Some(value);
             }
             at = match &block.end {
                 End::Return => {
-                    return match locals[RETURN as usize] {
-                        Some(Local::Text(text)) => Ok(text),
-                        Some(Local::Bits(bits)) => Ok(Const::scalar(
-                            subst(body.vars[RETURN as usize].ty, &args),
-                            bits,
-                        )),
-                        _ => Err(UNEVALUATED),
-                    };
+                    return locals[RETURN as usize]
+                        .ok_or(UNEVALUATED)?
+                        .constant(subst(body.vars[RETURN as usize].ty, &args));
                 }
                 End::Goto(next) => *next,
+                End::Drop { place, next, .. }
+                    if place.parts.is_empty()
+                        && !self
+                            .solver
+                            .needs_drop(0, subst(body.vars[place.var as usize].ty, &args)) =>
+                {
+                    *next
+                }
                 End::Assert {
                     cond,
                     expected,
@@ -425,13 +919,266 @@ impl<'s> Program<'s> {
                     else {
                         return Err(UNEVALUATED);
                     };
+                    let path = self.solver.types.path_text(*item);
+                    if path == "core::intrinsics::const_eval_select" {
+                        let [tuple, selected, _] = &call.args[..] else {
+                            return Err(UNEVALUATED);
+                        };
+                        let TyKind::FnDef(FnItem::Fn(function), generic) =
+                            *ty(&self.solver, selected)?.kind()
+                        else {
+                            return Err(UNEVALUATED);
+                        };
+                        let Local::Aggregate(tuple) = self.read_const(tuple, args, &locals)? else {
+                            return Err(UNEVALUATED);
+                        };
+                        let ConstKind::Value(_, ConstValue::Tree(_, fields)) = tuple.kind() else {
+                            return Err(UNEVALUATED);
+                        };
+                        let inputs = fields
+                            .iter()
+                            .copied()
+                            .map(Local::from_const)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let body = self.ready(Source::Item(function)).ok_or(UNEVALUATED)?;
+                        let result = self.eval_body(&body, generic, &inputs, depth + 1)?;
+                        locals[call.dest.var as usize] = Some(Local::from_const(result)?);
+                        at = call.next.ok_or(UNEVALUATED)?;
+                        continue;
+                    }
                     let inputs = call
                         .args
                         .iter()
                         .map(|arg| self.read_const(arg, args, &locals))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let path = self.solver.types.path_text(*item);
                     let result = match (path.as_str(), inputs.as_slice()) {
+                        ("core::intrinsics::bswap", [Local::Bits(bits)]) => {
+                            Local::Bits(bits.swap_bytes() >> (128 - width(params[0].ty())?))
+                        }
+                        ("core::intrinsics::size_of_val", [pointer]) => {
+                            let t = self.normal(params[0].ty());
+                            let size = match *t.kind() {
+                                TyKind::Slice(elem) => {
+                                    self.layout(elem)?.size * pointer.length(self)? as u64
+                                }
+                                TyKind::Str => pointer.length(self)? as u64,
+                                _ if self.is_sized(t) => self.layout(t)?.size,
+                                _ => return Err(UNEVALUATED),
+                            };
+                            Local::Bits(size as u128)
+                        }
+                        (
+                            "core::intrinsics::offset",
+                            [Local::Aggregate(ptr), Local::Bits(index)],
+                        ) => {
+                            let ConstKind::Value(ty, val) = ptr.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            let inner = match val {
+                                ConstValue::Ref(inner) => *inner,
+                                ConstValue::Static(item)
+                                    if matches!(
+                                        self.solver.types.kind(*item),
+                                        ItemKind::Static { mutable: false, .. }
+                                    ) =>
+                                {
+                                    self.evaluate(Source::Item(*item), Args::empty())?
+                                }
+                                _ => return Err(UNEVALUATED),
+                            };
+                            let ConstKind::Value(array, ConstValue::Tree(_, fields)) = inner.kind()
+                            else {
+                                return Err(UNEVALUATED);
+                            };
+                            let TyKind::Array(elem, _) = *array.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            let TyKind::Ptr(target, _) = *ty.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            if target != elem {
+                                return Err(UNEVALUATED);
+                            }
+                            let element = *fields.get(*index as usize).ok_or(UNEVALUATED)?;
+                            Local::Aggregate(Const::new(ConstKind::Value(
+                                *ty,
+                                ConstValue::Ref(element),
+                            )))
+                        }
+                        (
+                            "core::intrinsics::saturating_add" | "core::intrinsics::saturating_sub",
+                            [Local::Bits(a), Local::Bits(b)],
+                        ) => {
+                            let ty = params[0].ty();
+                            let add = path.ends_with("add");
+                            let (v, overflow) =
+                                binary(if add { Op::Add } else { Op::Sub }, ty, *a, *b)?;
+                            let max = u128::MAX >> (128 - width(ty)?);
+                            Local::Bits(if !overflow {
+                                v
+                            } else if matches!(ty.kind(), TyKind::Int(i) if i.signed()) {
+                                if a > &(max >> 1) {
+                                    (max >> 1) + 1
+                                } else {
+                                    max >> 1
+                                }
+                            } else if add {
+                                max
+                            } else {
+                                0
+                            })
+                        }
+                        (
+                            "core::cmp::PartialEq::eq",
+                            [Local::Aggregate(a), Local::Aggregate(b)],
+                        ) if matches!(params[0].ty().kind(),TyKind::Adt(id,_) if self.solver.types.path_text(*id)=="core::any::TypeId") =>
+                        {
+                            let (
+                                ConstKind::Value(_, ConstValue::Ref(a)),
+                                ConstKind::Value(_, ConstValue::Ref(b)),
+                            ) = (a.kind(), b.kind())
+                            else {
+                                return Err(UNEVALUATED);
+                            };
+                            Local::Bits((self.pack_bits(*a)? == self.pack_bits(*b)?) as u128)
+                        }
+                        (
+                            "core::intrinsics::ctlz" | "core::intrinsics::ctlz_nonzero",
+                            [Local::Bits(value)],
+                        ) => Local::Bits(
+                            (value.leading_zeros() - (128 - width(params[0].ty())?)) as u128,
+                        ),
+                        (
+                            "core::intrinsics::wrapping_add"
+                            | "core::intrinsics::wrapping_mul"
+                            | "core::intrinsics::wrapping_sub",
+                            [Local::Bits(a), Local::Bits(b)],
+                        ) => {
+                            let op = if path.ends_with("add") {
+                                Op::Add
+                            } else if path.ends_with("mul") {
+                                Op::Mul
+                            } else {
+                                Op::Sub
+                            };
+                            Local::Bits(binary(op, params[0].ty(), *a, *b)?.0)
+                        }
+                        ("core::intrinsics::simd::simd_splat", [value]) => {
+                            let ty = self.normal(params[0].ty());
+                            let TyKind::Adt(item, generic) = *ty.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            let fields = self.solver.fields(item);
+                            let array = self.normal(subst(fields[0][0], &generic));
+                            let TyKind::Array(elem, count) = *array.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            let count = self.bits(count)?;
+                            if count > 1 << 20 {
+                                return Err(Fault::TooBig);
+                            }
+                            let elements = vec![value.constant(elem)?; count as usize];
+                            let data = Const::new(ConstKind::Value(
+                                array,
+                                ConstValue::Tree(0, elements.into()),
+                            ));
+                            Local::Aggregate(Const::new(ConstKind::Value(
+                                ty,
+                                ConstValue::Tree(0, Box::new([data])),
+                            )))
+                        }
+                        ("core::mem::zeroed", []) => {
+                            let t = self.normal(params[0].ty());
+                            if !self.zero_valid(t)? {
+                                return Err(Fault::Invalid("invalid zero initialization"));
+                            }
+                            Local::from_const(self.unpack_bits(t, 0)?)?
+                        }
+                        ("core::intrinsics::bitreverse", [Local::Bits(bits)]) => {
+                            Local::Bits(bits.reverse_bits() >> (128 - width(params[0].ty())?))
+                        }
+                        ("core::intrinsics::aggregate_raw_ptr", [pointer, _])
+                            if self.layout(params[0].ty())?.size == 8 =>
+                        {
+                            *pointer
+                        }
+                        ("core::intrinsics::assert_zero_valid", []) => {
+                            if !self.zero_valid(params[0].ty())? {
+                                return Err(Fault::Invalid("invalid zero initialization"));
+                            }
+                            Local::Aggregate(Const::new(ConstKind::Value(
+                                Ty::UNIT(),
+                                ConstValue::Tree(0, Box::new([])),
+                            )))
+                        }
+                        ("core::intrinsics::type_id", []) => {
+                            let target = strip(self.normal(params[0].ty()));
+                            let to = subst(body.vars[call.dest.var as usize].ty, &args);
+                            Local::from_const(self.unpack_bits(to, target.id() as u128 + 1)?)?
+                        }
+                        ("core::intrinsics::type_name", []) => {
+                            let target = self.normal(params[0].ty());
+                            let name = self.solver.types.show(target, &[]);
+                            let to = subst(body.vars[call.dest.var as usize].ty, &args);
+                            Local::Text(Const::new(ConstKind::Value(
+                                to,
+                                ConstValue::Str(name.into_bytes().into()),
+                            )))
+                        }
+                        ("core::intrinsics::ptr_metadata", [ptr]) => {
+                            Local::Bits(ptr.length(self)? as u128)
+                        }
+                        ("core::intrinsics::needs_drop", []) => {
+                            let ty = self.normal(params[0].ty());
+                            Local::Bits(self.solver.needs_drop(0, ty) as u128)
+                        }
+                        (
+                            "core::intrinsics::unchecked_shl" | "core::intrinsics::unchecked_shr",
+                            [Local::Bits(a), Local::Bits(b)],
+                        ) => {
+                            let op = if path.ends_with("shl") {
+                                Op::Shl
+                            } else {
+                                Op::Shr
+                            };
+                            let (value, overflow) =
+                                binary(op, ty(&self.solver, &call.args[0])?, *a, *b)?;
+                            if overflow {
+                                return Err(Fault::Invalid("constant shift overflow"));
+                            }
+                            Local::Bits(value)
+                        }
+                        (
+                            "core::intrinsics::unchecked_add"
+                            | "core::intrinsics::unchecked_sub"
+                            | "core::intrinsics::unchecked_mul",
+                            [Local::Bits(a), Local::Bits(b)],
+                        ) => {
+                            let op = if path.ends_with("add") {
+                                Op::Add
+                            } else if path.ends_with("sub") {
+                                Op::Sub
+                            } else {
+                                Op::Mul
+                            };
+                            let (value, overflow) =
+                                binary(op, ty(&self.solver, &call.args[0])?, *a, *b)?;
+                            if overflow {
+                                return Err(Fault::Invalid("constant overflow"));
+                            }
+                            Local::Bits(value)
+                        }
+                        (
+                            "core::intrinsics::transmute" | "core::intrinsics::transmute_unchecked",
+                            [source],
+                        ) => {
+                            let from = ty(&self.solver, &call.args[0])?;
+                            let to = subst(body.vars[call.dest.var as usize].ty, &args);
+                            self.transmute(*source, from, to)?
+                        }
+                        ("core::intrinsics::ctpop", [Local::Bits(value)]) => {
+                            Local::Bits(value.count_ones() as u128)
+                        }
                         (
                             "core::mem::size_of"
                             | "core::intrinsics::size_of"
@@ -504,7 +1251,7 @@ impl<'s> Program<'s> {
                             {
                                 return Err(UNEVALUATED);
                             }
-                            let callee = self.body(Source::Item(item)).ok_or(UNEVALUATED)?;
+                            let callee = self.ready(Source::Item(item)).ok_or(UNEVALUATED)?;
                             Local::from_const(self.eval_body(
                                 &callee,
                                 params,
@@ -530,6 +1277,24 @@ impl<'s> Program<'s> {
     ) -> Result<Local, Fault> {
         match operand {
             Operand::Const(value) => match value.kind {
+                Literal::Zero
+                    if value.ty.is_unit() || matches!(value.ty.kind(), TyKind::FnDef(..)) =>
+                {
+                    Ok(Local::Aggregate(Const::new(ConstKind::Value(
+                        subst(value.ty, &args),
+                        ConstValue::Tree(0, Box::new([])),
+                    ))))
+                }
+                Literal::Static(item) => Ok(Local::Aggregate(Const::new(ConstKind::Value(
+                    subst(value.ty, &args),
+                    ConstValue::Static(item),
+                )))),
+                Literal::Bytes(ref bytes) | Literal::CStr(ref bytes) => {
+                    Ok(Local::Text(Const::new(ConstKind::Value(
+                        subst(value.ty, &args),
+                        ConstValue::Str(bytes.to_vec().into()),
+                    ))))
+                }
                 Literal::Scalar(bits) => Ok(Local::Bits(bits)),
                 Literal::Str(symbol) => {
                     let bytes = self.solver.types.session.interner.text(symbol).as_bytes();
@@ -547,6 +1312,114 @@ impl<'s> Program<'s> {
             Operand::Copy(place) | Operand::Move(place) => {
                 match (&place.parts[..], locals[place.var as usize]) {
                     ([], Some(value)) => Ok(value),
+                    ([Part::Deref, rest @ ..], Some(Local::Text(text))) => {
+                        let ConstKind::Value(ty, ConstValue::Str(bytes)) = text.kind() else {
+                            return Err(UNEVALUATED);
+                        };
+                        let (TyKind::Ref(_, target, _) | TyKind::Ptr(target, _)) = *ty.kind()
+                        else {
+                            return Err(UNEVALUATED);
+                        };
+                        let elem = match *target.kind() {
+                            TyKind::Array(elem, _) | TyKind::Slice(elem) => elem,
+                            _ => return Err(UNEVALUATED),
+                        };
+                        match rest {
+                            [] => {
+                                let fields = bytes
+                                    .iter()
+                                    .map(|b| self.unpack_bits(elem, *b as u128))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                Ok(Local::Aggregate(Const::new(ConstKind::Value(
+                                    target,
+                                    ConstValue::Tree(0, fields.into()),
+                                ))))
+                            }
+                            [Part::Subslice { from, to, from_end }] => {
+                                let end = if *from_end {
+                                    bytes.len().checked_sub(*to as usize).ok_or(UNEVALUATED)?
+                                } else {
+                                    *to as usize
+                                };
+                                let slice = bytes.get(*from as usize..end).ok_or(UNEVALUATED)?;
+                                Ok(Local::Text(Const::new(ConstKind::Value(
+                                    target,
+                                    ConstValue::Str(slice.into()),
+                                ))))
+                            }
+                            [part @ (Part::Index(_) | Part::At { .. })] => {
+                                let i = match part {
+                                    Part::Index(i) => {
+                                        locals[*i as usize].ok_or(UNEVALUATED)?.bits()? as usize
+                                    }
+                                    Part::At {
+                                        offset,
+                                        from_end: true,
+                                    } => bytes
+                                        .len()
+                                        .checked_sub(*offset as usize)
+                                        .ok_or(UNEVALUATED)?,
+                                    Part::At { offset, .. } => *offset as usize,
+                                    _ => unreachable!(),
+                                };
+                                Local::from_const(
+                                    self.unpack_bits(
+                                        elem,
+                                        *bytes.get(i).ok_or(UNEVALUATED)? as u128,
+                                    )?,
+                                )
+                            }
+                            _ => Err(UNEVALUATED),
+                        }
+                    }
+                    (parts, Some(Local::Aggregate(mut aggregate))) => {
+                        for part in parts {
+                            if let (Part::Deref, ConstKind::Value(_, ConstValue::Str(_))) =
+                                (part, aggregate.kind())
+                            {
+                                continue;
+                            }
+                            if let (Part::Deref, ConstKind::Value(_, ConstValue::Static(item))) =
+                                (part, aggregate.kind())
+                                && matches!(
+                                    self.solver.types.kind(*item),
+                                    ItemKind::Static {
+                                        mutable: false,
+                                        value: Some(_),
+                                        ..
+                                    }
+                                )
+                            {
+                                aggregate = self.evaluate(Source::Item(*item), Args::empty())?;
+                                continue;
+                            }
+                            if let (Part::Deref, ConstKind::Value(_, ConstValue::Ref(inner))) =
+                                (part, aggregate.kind())
+                            {
+                                aggregate = *inner;
+                                continue;
+                            }
+                            let ConstKind::Value(_, ConstValue::Tree(variant, fields)) =
+                                aggregate.kind()
+                            else {
+                                return Err(UNEVALUATED);
+                            };
+                            let index = match part {
+                                Part::Field(i, _) => *i as usize,
+                                Part::Index(i) => {
+                                    locals[*i as usize].ok_or(UNEVALUATED)?.bits()? as usize
+                                }
+                                Part::Downcast(i) if i == variant => continue,
+                                Part::At {
+                                    offset,
+                                    from_end: false,
+                                } => *offset as usize,
+                                _ => return Err(UNEVALUATED),
+                            };
+                            aggregate = *fields.get(index).ok_or(UNEVALUATED)?;
+                        }
+                        Local::from_const(aggregate)
+                    }
                     ([Part::Field(0, _)], Some(Local::Checked(bits, _))) => Ok(Local::Bits(bits)),
                     ([Part::Field(1, _)], Some(Local::Checked(_, flag))) => {
                         Ok(Local::Bits(flag as u128))
@@ -566,7 +1439,7 @@ impl<'s> Program<'s> {
                 (data.owner, matches!(data.origin, Origin::Body))
             }
             Source::Default(item, _) | Source::Discriminant(item, _) => (item, false),
-            Source::Drop(_) => return None,
+            Source::Drop(_) | Source::Constructor(_) => return None,
         })
     }
 
@@ -613,7 +1486,7 @@ impl<'s> Program<'s> {
         self.solver.enter_crate(krate);
         let made = if inner {
             let body = self.solver.types.session.body(item);
-            self.solver.index();
+            self.index.update(&mut self.solver);
             body.map(|body| {
                 let typed = check_body(&mut self.solver, &mut self.index, item, &body);
                 let checks = self.checked.contains(&krate);

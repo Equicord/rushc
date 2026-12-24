@@ -297,6 +297,10 @@ pub enum Value {
     Scalar(u128),
     Str(Box<[u8]>),
     Tree(u32, Box<[Const]>),
+    Ref(Const),
+    Static(ItemId),
+    Function(ItemId, Args),
+    Closure(ClosureId, Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -14,6 +14,47 @@ fn native_program() {
         &source,
         r#"
 unsafe extern "C" { fn putchar(c: i32) -> i32; }
+use core::sync::atomic::{AtomicUsize, Ordering};
+static COUNTER: AtomicUsize = AtomicUsize::new(13);
+const NEXT: fn(u32) -> u32 = |x| x + 1;
+
+struct Point { x: i32, y: i32 }
+enum Pick { One(i32), Both(Point), None }
+static DEFAULT: i32 = 7;
+const ORIGIN: Point = Point { x: 0, y: 9 };
+
+fn select(p: Point) -> Pick {
+    if p.x < 0 { Pick::None } else if p.x == 0 { Pick::One(p.y) } else { Pick::Both(p) }
+}
+
+fn calc(p: Point) -> i32 {
+    match select(p) { Pick::One(v) => v, Pick::Both(q) => q.x + q.y, Pick::None => 0 }
+}
+
+fn borrow(p: &Point, flag: bool) -> Option<&Point> {
+    if flag { Some(p) } else { None }
+}
+
+fn apply(cb: fn(u32) -> u32, n: u32) -> u32 { cb(n) }
+fn update(cb: &mut dyn FnMut(i32) -> i32) -> i32 { cb(9) }
+fn read(cb: &dyn Fn(i32) -> i32) -> i32 { cb(5) }
+trait Add { fn add(&self, n: i32) -> i32; }
+trait Number: Add { fn value(&self) -> i32; }
+impl Add for Point { fn add(&self, n: i32) -> i32 { self.x + n } }
+impl Number for Point { fn value(&self) -> i32 { self.y } }
+fn total(p: &dyn Number) -> i32 { p.add(p.value()) }
+fn add(p: &dyn Add) -> i32 { p.add(5) }
+fn upcast(p: &dyn Number) -> i32 { add(p) }
+struct Set<'a>(&'a mut i32);
+impl Drop for Set<'_> { fn drop(&mut self) { *self.0 = 9; } }
+#[track_caller]
+fn line() -> u32 { core::panic::Location::caller().line() }
+fn number() -> i32 { 33 }
+#[cfg(not(target_os="macos"))]
+core::arch::global_asm!(".globl asm_test", "asm_test:", "jmp {f}", f = sym number);
+#[cfg(target_os="macos")]
+core::arch::global_asm!(".globl _asm_test", "_asm_test:", "jmp {f}", f = sym number);
+unsafe extern "C" { fn asm_test() -> i32; }
 
 fn fib(n: u32) -> u32 {
     if n < 2 { n } else { fib(n - 2) + fib(n - 1) }
@@ -28,8 +69,48 @@ fn show(text: &[u8]) {
 }
 
 fn main() {
-    let n = fib(9);
+    struct Local;
+    impl Local { fn new() -> i32 { 11 } }
+    assert!(unsafe { asm_test() } == 33);
+    assert!(calc(Point { x: 2, y: 3 }) == 5);
+    assert!(calc(ORIGIN) == 9);
+    assert!(calc(Point { x: -1, y: 4 }) == 0);
+    let p = Point { x: Local::new(), y: 1 };
+    assert!(total(&p) == 12);
+    assert!(upcast(&p) == 16);
+    let make: fn(i32) -> Pick = Pick::One;
+    assert!(matches!(make(22), Pick::One(22)));
+    let pair = (4i32, 7i32);
+    assert!(pair.clone().1 == 7);
+    let mut changed = 0;
+    { let _guard = Set(&mut changed); }
+    assert!(changed == 9);
+    assert!(line() == line!());
+    assert!(7u32.count_ones() == 3);
+    let x = match borrow(&p, true) { Some(t) => t.x, None => 0 };
+    assert!(x == 11);
+    let y = match borrow(&p, false) { Some(t) => t.x, None => DEFAULT };
+    assert!(y == 7);
+    let n = apply(fib, 9);
     assert!(n == 34);
+    assert!(apply(NEXT, 8) == 9);
+    let mut count = 4;
+    assert!(update(&mut |x| { count += x; count }) == 13);
+    assert!(read(&|x| x + count) == 18);
+    assert!(COUNTER.load(Ordering::Relaxed) == 13);
+    assert!(COUNTER.fetch_add(1, Ordering::AcqRel) == 13);
+    assert!(COUNTER.compare_exchange(14, 17, Ordering::SeqCst, Ordering::Acquire).is_ok());
+    COUNTER.store(4, Ordering::Release);
+    assert!(COUNTER.load(Ordering::Acquire) == 4);
+    assert!(253u8.saturating_add(4) == 255);
+    assert!((-124i8).saturating_sub(10) == -128);
+    assert!(9i32.cmp(&10).is_lt());
+    let wide = (1u128 << 88) + 9;
+    assert!(wide * 3 >> 88 == 3);
+    assert!((wide * 3 + 1) / wide == 3);
+    assert!((wide * 3 + 1) % wide == 1);
+    assert!((wide << 6) >> 6 == wide);
+    assert!((-17i128 >> 103) == -1);
     show(b"rushc");
     unsafe { putchar(n as i32 + 14); }
 }
@@ -90,18 +171,58 @@ pub extern "C" fn calculate(x: i32, y: i32) -> i32 {
 pub extern "C" fn scale(x: f64, y: f64) -> f64 {
     if x >= y { x / y } else { x * 2.0 - y }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cast_wide(x: f64, signed: bool, high: bool) -> u64 {
+    let bits = if signed { (x as i128) as u128 } else { x as u128 };
+    if high { (bits >> 64) as u64 } else { bits as u64 }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+pub struct Small { a: i32, b: i32 }
+#[cfg(windows)]
+#[repr(C)]
+pub struct Large { a: i64, b: i64 }
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large {
+    let z = f(y);
+    Large { a: (x.a + z.b) as i64, b: (x.b - z.a) as i64 }
+}
 "#,
     )
     .unwrap();
     fs::write(
         &driver,
         r#"
+#[repr(C)]
+struct Small { a: i32, b: i32 }
+#[repr(C)]
+struct Large { a: i64, b: i64 }
+extern "C" fn convert(y: Large) -> Small { Small { a: y.a as i32, b: y.b as i32 } }
 unsafe extern "C" {
+    #[cfg(windows)]
+    fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large;
     fn calculate(x: i32, y: i32) -> i32;
     fn scale(x: f64, y: f64) -> f64;
+    fn cast_wide(x: f64, signed: bool, high: bool) -> u64;
 }
 
 fn main() {
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1.75, -3.9, 1e21, -1e26, 1e38, -1e39, 1e40] {
+        for signed in [false, true] {
+            let expected = if signed { (x as i128) as u128 } else { x as u128 };
+            let high = unsafe { cast_wide(x, signed, true) } as u128;
+            let low = unsafe { cast_wide(x, signed, false) } as u128;
+            assert_eq!((high << 64) | low, expected, "{x} signed={signed}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let result = unsafe { transform(Small {a: 4, b: 9}, Large {a: 5, b: 7}, convert) };
+        assert_eq!((result.a, result.b), (11, 4));
+    }
     for x in -50..=50 {
         for y in -50..=50 {
             let sum = (x - y) * 2 + 24;
@@ -144,5 +265,93 @@ fn main() {
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("expected i32"));
     assert_eq!(fs::read(&object).unwrap(), good);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
+fn native_workspace() {
+    let dir = std::env::temp_dir().join(format!("rushc-workspace-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("math/src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"
+[package]
+name = "test-app"
+edition = "2024"
+version = "0.0.1"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+numbers = { path = "math", package = "math" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("math/Cargo.toml"),
+        "[package]\nname='math'\nversion='0.0.1'\nedition='2024'",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("math/src/lib.rs"),
+        "pub fn sum(a: i32, b: i32) -> i32 { a + b }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn api(a: i32, b: i32) -> i32 { numbers::sum(a, b) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("build.rs"),
+        r#"
+fn main() { println!("cargo:rustc-env=TEST_VALUE=hello"); }
+"#,
+    )
+    .unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
+    compile
+        .current_dir(&dir)
+        .args(["native", "--manifest-path", "Cargo.toml", "--offline"]);
+    let target = dir.join("target/rushc-native");
+    for n in [23, 42] {
+        fs::write(
+            dir.join("src/main.rs"),
+            format!(
+                r#"
+fn main() -> i32 {{
+    let mut items = Vec::new();
+    for i in 0..48 {{ items.push(i); }}
+    assert!(items[47] == 47);
+    let pair = (String::from("native"), 1);
+    let copy = pair.clone();
+    drop(pair);
+    assert!(copy.0 == "native");
+    numbers::sum(env!("TEST_VALUE").len() as i32, {n} - 5)
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let output = compile.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dll = format!(
+            "{}test_app{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        assert!(target.join(dll).is_file());
+        let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(Command::new(exe).status().unwrap().code(), Some(n));
+    }
     fs::remove_dir_all(dir).unwrap();
 }

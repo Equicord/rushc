@@ -1478,7 +1478,12 @@ impl Session {
             let with_copy = along(word::COPY_TRAIT);
             let with_ord = along(word::ORD_TRAIT);
             if kind == word::PROC_MACRO {
-                continue;
+                let data = &self.macros[id as usize];
+                if self.interner.text(self.crates[data.krate as usize].name) != "bytemuck_derive"
+                    || self.interner.text(data.name) != "AnyBitPattern"
+                {
+                    continue;
+                }
             }
             let data = &self.items[item as usize];
             let (module, buffer) = (data.module, data.buffer);

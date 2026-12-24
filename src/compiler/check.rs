@@ -75,6 +75,7 @@ pub struct Typed {
 
 #[derive(Default)]
 pub struct Index {
+    indexed: usize,
     pub traits: Map<Symbol, Vec<(ItemId, ItemId)>>,
     pub inherent: Map<(Simple, Symbol), Vec<(ItemId, ItemId)>>,
     pub scopes: Map<ModuleId, Rc<Set<ItemId>>>,
@@ -127,28 +128,7 @@ const OPS: &[(&str, &str, &str)] = &[
 impl Index {
     pub fn new(solver: &mut Solver) -> Self {
         let mut made = Index::default();
-        for item in 0..solver.types.session.items.len() as ItemId {
-            if !solver.types.is_trait(item) {
-                continue;
-            }
-            for &member in &solver.types.session.items[item as usize].members {
-                if let ItemKind::Fn(_) | ItemKind::Const { .. } = solver.types.kind(member) {
-                    let name = solver.types.name(member);
-                    made.traits.entry(name).or_default().push((item, member));
-                }
-            }
-        }
-        for (key, impls) in &solver.inherent {
-            for &item in impls {
-                for &member in &solver.types.session.items[item as usize].members {
-                    if let ItemKind::Fn(_) | ItemKind::Const { .. } = solver.types.kind(member) {
-                        let name = solver.types.name(member);
-                        let list = made.inherent.entry((*key, name)).or_default();
-                        list.push((item, member));
-                    }
-                }
-            }
-        }
+        made.update(solver);
         for (key, lang, method) in OPS {
             let method = solver.types.session.interner.intern(method);
             if let Some(item) = solver.types.lang(lang)
@@ -158,6 +138,34 @@ impl Index {
             }
         }
         made
+    }
+
+    pub fn update(&mut self, solver: &mut Solver) {
+        solver.index();
+        while self.indexed < solver.types.session.items.len() {
+            let item = self.indexed as ItemId;
+            self.indexed += 1;
+            let key = match solver.types.kind(item) {
+                ItemKind::Impl(data) if data.of_trait.is_none() => {
+                    let Some(key) = super::solve::simple(solver.types.type_of(item)) else {
+                        continue;
+                    };
+                    Some(key)
+                }
+                _ if solver.types.is_trait(item) => None,
+                _ => continue,
+            };
+            for &member in &solver.types.session.items[item as usize].members {
+                if let ItemKind::Fn(_) | ItemKind::Const { .. } = solver.types.kind(member) {
+                    let name = solver.types.name(member);
+                    let list = match key {
+                        Some(key) => self.inherent.entry((key, name)).or_default(),
+                        None => self.traits.entry(name).or_default(),
+                    };
+                    list.push((item, member));
+                }
+            }
+        }
     }
 }
 
