@@ -22,7 +22,7 @@ pub enum Source {
     Drop(Ty),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     pub source: Source,
     pub vars: Vec<Var>,
@@ -38,7 +38,7 @@ pub struct Var {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub stmts: Vec<(Stmt, Span)>,
     pub end: End,
@@ -183,7 +183,7 @@ pub enum Failure {
     RemainderByZero,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum AsmOperand {
     In(Reg, Operand),
     Out(Reg, bool, Option<Place>),
@@ -194,7 +194,7 @@ pub enum AsmOperand {
     Label(BlockId),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Asm {
     pub kind: AsmKind,
     pub template: Vec<String>,
@@ -205,7 +205,7 @@ pub struct Asm {
     pub unwind: Unwind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Call {
     pub func: Operand,
     pub args: Vec<Operand>,
@@ -214,7 +214,7 @@ pub struct Call {
     pub unwind: Unwind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum End {
     Open,
     Goto(BlockId),

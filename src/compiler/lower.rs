@@ -103,7 +103,16 @@ impl Session {
         }
     }
 
-    pub fn body(&mut self, id: ItemId) -> Option<Body> {
+    pub fn body(&mut self, id: ItemId) -> Option<Rc<Body>> {
+        if let Some(found) = self.bodies.get(&id) {
+            return found.clone();
+        }
+        let made = self.lower_body(id).map(Rc::new);
+        self.bodies.insert(id, made.clone());
+        made
+    }
+
+    fn lower_body(&mut self, id: ItemId) -> Option<Body> {
         let item = self.items[id as usize].item.clone();
         let mut lower = Lower::new(self, id);
         let mut params = Vec::new();

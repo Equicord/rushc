@@ -213,6 +213,7 @@ pub struct Session {
     derives: Vec<Derive>,
     pub lang: HashMap<Symbol, Res>,
     pub assemblies: Vec<Assembly>,
+    pub bodies: HashMap<ItemId, Option<Rc<super::hir::Body>>>,
     pub problems: Vec<Problem>,
     fallback: bool,
 }
@@ -2368,11 +2369,15 @@ mod tests {
     use super::super::check::{Index, Typed, check_body, check_signature};
     use super::super::mir::{self, Verifier};
     use super::super::solve::{Solver, check_impls};
-    use super::super::ty::{Flags, FnItem, Ty, TyKind};
+    use super::super::ty::{Flags, FnItem, Set, Ty, TyKind, strip};
     use super::*;
-    use crate::compiler::collect::Types;
+    use crate::compiler::collect::{ParamKind, Types};
     use crate::compiler::elaborate;
     use crate::compiler::hir;
+    use crate::compiler::layout::show;
+    use crate::compiler::program::Program;
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -2597,6 +2602,60 @@ mod tests {
             counts.join(" "),
             calls.join(" ")
         )
+    }
+
+    fn list_layouts(session: &mut Session, names: &[(CrateId, OsString)], folder: &FilePath) {
+        let start = Instant::now();
+        let solver = Solver::new(session);
+        let mut program = Program::new(solver, names[0].0);
+        let mut faults: HashMap<String, usize> = HashMap::new();
+        for (krate, name) in names {
+            program.krate = *krate;
+            program.solver.enter(*krate, true);
+            let count = program.solver.types.session.items.len() as ItemId;
+            let mut found = BTreeSet::new();
+            let mut seen = Set::default();
+            for item in 0..count {
+                let types = &mut program.solver.types;
+                if types.crate_of(item) != *krate {
+                    continue;
+                }
+                let params = types.params(item);
+                if params
+                    .iter()
+                    .any(|param| !matches!(param.kind, ParamKind::Lifetime))
+                {
+                    continue;
+                }
+                let mut list = match types.kind(item) {
+                    ItemKind::Struct(..) | ItemKind::Enum(..) | ItemKind::Union(..) => {
+                        vec![strip(types.type_of(item))]
+                    }
+                    _ => Vec::new(),
+                };
+                if let Some(body) = program.body(mir::Source::Item(item)) {
+                    list.extend(body.vars.iter().map(|var| var.ty));
+                }
+                for ty in list {
+                    let ty = program.normal(ty);
+                    if !seen.insert(ty) {
+                        continue;
+                    }
+                    let made = match program.layout(ty) {
+                        Ok(layout) => show::text(&layout),
+                        Err(fault) => {
+                            *faults.entry(format!("{fault:?}")).or_default() += 1;
+                            format!("{fault:?}")
+                        }
+                    };
+                    let ty = program.solver.types.show(ty, &[]);
+                    found.insert(format!("{ty}\t{made}\n"));
+                }
+            }
+            let text: String = found.into_iter().collect();
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        println!("layouts in {:?}, {faults:?}", start.elapsed());
     }
 
     fn list_body(solver: &mut Solver, item: ItemId, body: &hir::Body, typed: &Typed) -> String {
@@ -3139,6 +3198,9 @@ mod tests {
                 let mut solver = Solver::new(&mut session);
                 println!("impls listed in {:?}", start.elapsed());
                 check_impls(&mut solver);
+            }
+            if let Some(folder) = std::env::var_os("RUSHC_LAYOUTS").map(PathBuf::from) {
+                list_layouts(&mut session, &names, &folder);
             }
             if let Some(checked) = &checked {
                 let limit = std::env::var("RUSHC_LIMIT").map_or(usize::MAX, |n| n.parse().unwrap());

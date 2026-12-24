@@ -41,7 +41,7 @@ lang! {
     manually_drop "manually_drop" owned_box "owned_box" deref "deref" deref_target "deref_target"
     deref_mut "deref_mut" deref_pure "deref_pure" coerce_unsized "coerce_unsized" from "From"
     into_future "into_future" future_output "future_output" va_list "va_list" cstr "CStr"
-    unsafe_cell "unsafe_cell" receiver "receiver" receiver_target "receiver_target" drop "drop"
+    unsafe_cell "unsafe_cell" unsafe_pinned "unsafe_pinned" receiver "receiver" receiver_target "receiver_target" drop "drop"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -204,6 +204,20 @@ struct Frame {
     coinductive: bool,
 }
 
+#[derive(Default)]
+struct Answers {
+    traits: Map<(EnvId, ItemId, Args), Answer>,
+    projected: Map<(EnvId, ItemId, Args), Arg>,
+    drops: Map<(EnvId, Ty), bool>,
+}
+
+pub enum Found {
+    Item(ItemId, Args),
+    Builtin,
+    Object,
+    Nothing,
+}
+
 pub struct Solver<'s> {
     pub types: Types<'s>,
     pub table: Table,
@@ -213,7 +227,10 @@ pub struct Solver<'s> {
     pub overflows: u32,
     pub leaks: Set<OpaqueId>,
     pub defining: Vec<(OpaqueId, Args, Ty)>,
-    visible: Vec<bool>,
+    pub hidden: Map<OpaqueId, Ty>,
+    pub missing: Set<OpaqueId>,
+    world: (Vec<bool>, bool),
+    worlds: Map<(Vec<bool>, bool), Answers>,
     indexed: usize,
     impls: Map<ItemId, Impls>,
     pub inherent: Map<Simple, Vec<ItemId>>,
@@ -232,9 +249,7 @@ pub struct Solver<'s> {
     env_ids: Map<ItemId, EnvId>,
     env_lists: Map<Rc<[Goal]>, EnvId>,
     envs: Vec<Env>,
-    answers: Map<(EnvId, ItemId, Args), Answer>,
-    projected: Map<(EnvId, ItemId, Args), Arg>,
-    drops: Map<(EnvId, Ty), bool>,
+    answers: Answers,
     drop_impls: Map<ItemId, Option<ItemId>>,
     stack: Vec<Frame>,
     lowest: usize,
@@ -272,10 +287,28 @@ impl Folder for Normalizer<'_, '_> {
                     }
                 }
             }
-            TyKind::Opaque(id, args) => self
-                .solver
-                .project_opaque(self.env, *id, *args, self.depth, self.nested)
-                .unwrap_or(ty),
+            TyKind::Opaque(id, args) => {
+                let found =
+                    self.solver
+                        .project_opaque(self.env, *id, *args, self.depth, self.nested);
+                match found {
+                    Some(found) => found,
+                    None if self.solver.world.1 && self.depth <= LIMIT => {
+                        match self.solver.hidden.get(id) {
+                            Some(hidden) => {
+                                let hidden = subst(*hidden, args);
+                                self.solver
+                                    .normalize(self.env, hidden, self.depth + 1, self.nested)
+                            }
+                            None => {
+                                self.solver.missing.insert(*id);
+                                ty
+                            }
+                        }
+                    }
+                    None => ty,
+                }
+            }
             _ => ty,
         }
     }
@@ -382,7 +415,10 @@ impl<'s> Solver<'s> {
             overflows: 0,
             leaks: Set::default(),
             defining: Vec::new(),
-            visible: Vec::new(),
+            hidden: Map::default(),
+            missing: Set::default(),
+            world: Default::default(),
+            worlds: Map::default(),
             indexed: 0,
             impls: Map::default(),
             inherent: Map::default(),
@@ -404,9 +440,7 @@ impl<'s> Solver<'s> {
                 goals: none.clone(),
                 has_global: false,
             }],
-            answers: Map::default(),
-            projected: Map::default(),
-            drops: Map::default(),
+            answers: Answers::default(),
             drop_impls: Map::default(),
             stack: Vec::new(),
             lowest: usize::MAX,
@@ -447,6 +481,10 @@ impl<'s> Solver<'s> {
     }
 
     pub fn enter_crate(&mut self, krate: CrateId) {
+        self.enter(krate, false);
+    }
+
+    pub fn enter(&mut self, krate: CrateId, reveals: bool) {
         let crates = &self.types.session.crates;
         let mut visible = vec![false; crates.len()];
         let mut list = vec![krate];
@@ -456,16 +494,17 @@ impl<'s> Solver<'s> {
                 list.extend(&crates[next as usize].loaded);
             }
         }
-        if visible != self.visible {
-            self.visible = visible;
-            self.answers.clear();
-            self.projected.clear();
-            self.drops.clear();
+        let world = (visible, reveals);
+        if world != self.world {
+            let answers = self.worlds.remove(&world).unwrap_or_default();
+            let answers = replace(&mut self.answers, answers);
+            let world = replace(&mut self.world, world);
+            self.worlds.insert(world, answers);
         }
     }
 
     pub fn is_visible(&self, item: ItemId) -> bool {
-        self.visible[self.types.crate_of(item) as usize]
+        self.world.0[self.types.crate_of(item) as usize]
     }
 
     pub fn impl_ref(&self, item: ItemId) -> Option<(ItemId, Args)> {
@@ -527,10 +566,10 @@ impl<'s> Solver<'s> {
             TyKind::Tuple(args) => return args.types().any(|ty| self.needs_drop(env, ty)),
             _ => {}
         }
-        if let Some(found) = self.drops.get(&(env, ty)) {
+        if let Some(found) = self.answers.drops.get(&(env, ty)) {
             return *found;
         }
-        self.drops.insert((env, ty), false);
+        self.answers.drops.insert((env, ty), false);
         let made = match ty.kind() {
             TyKind::Adt(item, _) if *item == self.lang.manually_drop => false,
             TyKind::Adt(item, _) if *item == self.lang.owned_box => true,
@@ -556,7 +595,11 @@ impl<'s> Solver<'s> {
             }
             _ => !self.is_copy(env, ty),
         };
-        self.drops.insert((env, ty), made);
+        if self.missing.is_empty() {
+            self.answers.drops.insert((env, ty), made);
+        } else {
+            self.answers.drops.remove(&(env, ty));
+        }
         made
     }
 
@@ -1050,7 +1093,7 @@ impl<'s> Solver<'s> {
         }
         let env = self.key_env(env, args.flags());
         let closed = self.cacheable(args.flags());
-        if closed && let Some(found) = self.answers.get(&(env, id, args)) {
+        if closed && let Some(found) = self.answers.traits.get(&(env, id, args)) {
             return *found;
         }
         if depth > LIMIT {
@@ -1104,8 +1147,8 @@ impl<'s> Solver<'s> {
         self.table.rollback(snapshot);
         self.stack.pop();
         let free = self.lowest >= index;
-        if free && closed {
-            self.answers.insert((env, id, args), answer);
+        if free && closed && self.missing.is_empty() {
+            self.answers.traits.insert((env, id, args), answer);
         }
         self.lowest = if free { outer } else { outer.min(self.lowest) };
         answer
@@ -1155,7 +1198,7 @@ impl<'s> Solver<'s> {
                         let key = (self.key_env(env, args.flags()), id, args);
                         if args[0].ty().is_var() {
                             answer = answer.min(Answer::Maybe);
-                        } else if let Some(known) = self.answers.get(&key) {
+                        } else if let Some(known) = self.answers.traits.get(&key) {
                             answer = answer.min(*known);
                         } else if seen.insert((id, args)) {
                             list.push((id, args));
@@ -1168,11 +1211,11 @@ impl<'s> Solver<'s> {
                 return answer;
             }
         }
-        if answer == Answer::Yes && self.lowest == usize::MAX {
+        if answer == Answer::Yes && self.lowest == usize::MAX && self.missing.is_empty() {
             for (id, args) in list {
                 if self.cacheable(args.flags()) {
                     let env = self.key_env(env, args.flags());
-                    self.answers.insert((env, id, args), answer);
+                    self.answers.traits.insert((env, id, args), answer);
                 }
             }
         }
@@ -1870,7 +1913,7 @@ impl<'s> Solver<'s> {
             return self.project_open(env, assoc, args, depth, nested);
         }
         let key = (self.key_env(env, args.flags()), assoc, args);
-        if let Some(found) = self.projected.get(&key) {
+        if let Some(found) = self.answers.projected.get(&key) {
             return Some(*found);
         }
         let outer = replace(&mut self.lowest, usize::MAX);
@@ -1888,8 +1931,8 @@ impl<'s> Solver<'s> {
         self.lowest = self.lowest.min(outer);
         match found {
             Some(found) => {
-                if free {
-                    self.projected.insert(key, found);
+                if free && self.missing.is_empty() {
+                    self.answers.projected.insert(key, found);
                 }
                 Some(found)
             }
@@ -2036,7 +2079,9 @@ impl<'s> Solver<'s> {
         let is_const = self.is_const(assoc);
         let name = self.types.name(assoc);
         let (from, args) = match self.types.member(item, name, !is_const) {
-            Some(member) if self.types.is_default(member) => return self.rigid(assoc, args),
+            Some(member) if self.types.is_default(member) && !self.world.1 => {
+                return self.rigid(assoc, args);
+            }
             Some(member) => {
                 let mut list = fresh.to_vec();
                 list.extend_from_slice(&args[count..]);
@@ -2144,6 +2189,65 @@ impl<'s> Solver<'s> {
         Some(self.normalize(env, subst(found, &list), depth + 1, nested))
     }
 
+    pub fn is_sized(&mut self, env: EnvId, ty: Ty) -> bool {
+        let goal = self.trait_goal(self.lang.sized, ty);
+        self.evaluate(env, goal, 0) == Answer::Yes
+    }
+
+    pub fn find_member(&mut self, member: ItemId, args: Args) -> Found {
+        let Some(id) = self
+            .types
+            .parent(member)
+            .filter(|id| self.types.is_trait(*id))
+        else {
+            return Found::Item(member, args);
+        };
+        let count = self.types.params(id).len();
+        let trait_args = args.truncated(count);
+        let snapshot = self.table.start();
+        let found = match self.select(0, id, trait_args, 0) {
+            Choice::One(Candidate::Impl(item)) => {
+                let name = self.types.name(member);
+                let types = self.is_const(member);
+                let mut best = self
+                    .types
+                    .member(item, name, types)
+                    .map(|made| (item, made));
+                if best.is_none() {
+                    for other in self.relevant(id, trait_args[0].ty()) {
+                        if self.specializes(item, other)
+                            && best.is_none_or(|best| self.specializes(other, best.0))
+                            && let Some(made) = self.types.member(other, name, types)
+                        {
+                            best = Some((other, made));
+                        }
+                    }
+                }
+                match best {
+                    None => Found::Item(member, args),
+                    Some((item, made)) => {
+                        let mut nested = Vec::new();
+                        match self.match_impl(0, item, trait_args, 0, &mut nested) {
+                            Some(fresh) => {
+                                self.impl_goals(0, item, fresh, 0, &mut nested);
+                                self.settle(0, &mut nested, 0);
+                                let mut list = self.table.resolve(fresh).to_vec();
+                                list.extend_from_slice(&args[count..]);
+                                Found::Item(made, Args::new(list))
+                            }
+                            None => Found::Nothing,
+                        }
+                    }
+                }
+            }
+            Choice::One(Candidate::Object(_)) => Found::Object,
+            Choice::One(Candidate::Builtin(_) | Candidate::Auto(_)) => Found::Builtin,
+            _ => Found::Nothing,
+        };
+        self.table.rollback(snapshot);
+        found
+    }
+
     pub fn show_goal(&self, goal: Goal, names: &[Param]) -> String {
         let predicate = match goal {
             Goal::Trait(id, args) => Predicate::Trait(id, args),
@@ -2246,7 +2350,7 @@ pub fn check_impls(solver: &mut Solver) {
         start.elapsed(),
         solver.overflows,
         solver.table.guessed,
-        solver.answers.len()
+        solver.answers.traits.len()
     );
     slow.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (time, item) in slow.iter().take(5) {
