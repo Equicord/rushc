@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod arm64;
 mod assembler;
 mod ast;
 mod build;

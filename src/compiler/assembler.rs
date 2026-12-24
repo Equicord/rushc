@@ -1,9 +1,10 @@
+use super::arm64;
 use super::object::{
     Group, Linkage, Os, RelocKind, Section, SectionId, SectionKind, Symbol, SymbolId, SymbolKind,
 };
 use super::x64::{
-    Address, Assembler, Base, Cond, Extra, Index, Inst, Label, Length, Mask, Mem, NAMES, Operand,
-    Place, Prefer, Reg, Rounding, Segment, Target, Width, Xmm,
+    Address, Assembler, Base, Code, Cond, Extra, Index, Inst, Label, Length, Mask, Mem, NAMES,
+    Operand, Place, Prefer, Reg, Rounding, Segment, Target, Width, Xmm,
 };
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -14,6 +15,7 @@ pub use super::x64::Error;
 pub enum Syntax {
     Intel,
     Att,
+    Arm64,
 }
 
 #[derive(Debug)]
@@ -61,6 +63,10 @@ pub enum Directive {
     RestoreState,
     SignalFrame,
     Escape(Vec<u8>),
+    NegateRaState,
+    NegateRaStateWithPc,
+    BKeyFrame,
+    MteTaggedFrame,
     SehStart(SymbolId),
     SehEnd,
     SehEndFunclet,
@@ -74,6 +80,7 @@ pub enum Directive {
     SehPushFrame {
         code: bool,
     },
+    SehStep(arm64::Step),
     SehEndPrologue,
     SehStartEpilogue,
     SehEndEpilogue,
@@ -83,6 +90,169 @@ pub enum Directive {
         except: bool,
     },
     SehHandlerData,
+}
+
+pub trait Machine: Sized {
+    type Own: Default;
+
+    fn start() -> Self;
+    fn modifier(word: &str) -> Option<RelocKind>;
+    fn instruction(
+        parser: &mut Parser<Self>,
+        mnemonic: String,
+        extra: Extra,
+    ) -> Result<(), &'static str>;
+    fn directive(parser: &mut Parser<Self>, name: &str) -> Result<bool, &'static str>;
+    fn cfi(parser: &mut Parser<Self>, name: &str) -> Result<Directive, &'static str>;
+    fn seh(parser: &mut Parser<Self>, name: &str) -> Result<Directive, &'static str>;
+    fn dwarf_register(parser: &mut Parser<Self>) -> Result<u8, &'static str>;
+    fn end(parser: &mut Parser<Self>);
+
+    fn bytes(&mut self) -> &mut Vec<u8>;
+    fn label(&mut self) -> Label;
+    fn bind(&mut self, label: Label);
+    fn bind_symbol(&mut self, label: Label, symbol: SymbolId);
+    fn bind_same(&mut self, label: Label, other: Label);
+    fn distance(&self, from: Label, to: Label) -> Option<i64>;
+    fn align(&mut self, to: u32, fill: Option<u8>, most: u32);
+    fn address(&mut self, address: Address, bytes: u8);
+    fn difference(&mut self, to: Label, from: Label, addend: i64, bytes: u8);
+    fn finish(self) -> Result<Code, Error>;
+}
+
+macro_rules! same_code {
+    () => {
+        fn bytes(&mut self) -> &mut Vec<u8> {
+            &mut self.bytes
+        }
+
+        fn label(&mut self) -> Label {
+            self.label()
+        }
+
+        fn bind(&mut self, label: Label) {
+            self.bind(label);
+        }
+
+        fn bind_symbol(&mut self, label: Label, symbol: SymbolId) {
+            self.bind_symbol(label, symbol);
+        }
+
+        fn bind_same(&mut self, label: Label, other: Label) {
+            self.bind_same(label, other);
+        }
+
+        fn distance(&self, from: Label, to: Label) -> Option<i64> {
+            self.distance(from, to)
+        }
+
+        fn align(&mut self, to: u32, fill: Option<u8>, most: u32) {
+            self.align(to, fill, most);
+        }
+
+        fn address(&mut self, address: Address, bytes: u8) {
+            self.address(address, bytes);
+        }
+
+        fn difference(&mut self, to: Label, from: Label, addend: i64, bytes: u8) {
+            self.difference(to, from, addend, bytes);
+        }
+
+        fn finish(self) -> Result<Code, Error> {
+            self.finish()
+        }
+    };
+}
+pub(super) use same_code;
+
+impl Machine for Assembler {
+    type Own = ();
+
+    same_code!();
+
+    fn start() -> Self {
+        Assembler::default()
+    }
+
+    fn modifier(word: &str) -> Option<RelocKind> {
+        modifier(word)
+    }
+
+    fn instruction(
+        parser: &mut Parser<Self>,
+        mnemonic: String,
+        extra: Extra,
+    ) -> Result<(), &'static str> {
+        parser.instruction(mnemonic, extra)
+    }
+
+    fn directive(_: &mut Parser<Self>, _: &str) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+
+    fn cfi(_: &mut Parser<Self>, _: &str) -> Result<Directive, &'static str> {
+        Err("this directive is not supported")
+    }
+
+    fn seh(parser: &mut Parser<Self>, name: &str) -> Result<Directive, &'static str> {
+        Ok(match name {
+            "pushframe" => {
+                let code = parser.eat(b'@');
+                if code && parser.word() != Some("code") {
+                    return Err("expected `@code`");
+                }
+                Directive::SehPushFrame { code }
+            }
+            "pushreg" | "setframe" | "savereg" | "savexmm" => {
+                if parser.syntax == Syntax::Intel {
+                    parser.eat(b'%');
+                }
+                let register = parser.register()?;
+                let offset = if name == "pushreg" {
+                    0
+                } else {
+                    parser.expect(b',', "expected `,`")?;
+                    parser.constant()?
+                };
+                match (name, register) {
+                    ("pushreg", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
+                        Directive::SehPush(reg)
+                    }
+                    ("setframe", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
+                        Directive::SehSetFrame(reg, offset)
+                    }
+                    ("savereg", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
+                        Directive::SehSave(reg, offset)
+                    }
+                    (
+                        "savexmm",
+                        Register::Operand(Operand::Vector(Xmm(number @ 0..16), Length::X)),
+                    ) => Directive::SehSaveXmm(number, offset),
+                    _ => return Err("this register cannot be used here"),
+                }
+            }
+            _ => return Err("this directive is not supported"),
+        })
+    }
+
+    fn dwarf_register(parser: &mut Parser<Self>) -> Result<u8, &'static str> {
+        if parser.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            return u8::try_from(parser.constant()?).map_err(|_| "unknown register");
+        }
+        if parser.syntax == Syntax::Intel {
+            parser.eat(b'%');
+        }
+        match parser.register()? {
+            Register::Operand(Operand::Reg(reg, Width::Quad)) => {
+                Ok([0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15][reg as usize])
+            }
+            Register::Operand(Operand::Vector(Xmm(number @ 0..16), Length::X)) => Ok(17 + number),
+            Register::Rip => Ok(16),
+            _ => Err("this register cannot be used here"),
+        }
+    }
+
+    fn end(_: &mut Parser<Self>) {}
 }
 
 type NameId = u32;
@@ -105,17 +275,18 @@ struct Name {
     kind: Option<SymbolKind>,
     size: Option<Value>,
     symbol: Option<SymbolId>,
-    uses: Vec<(SectionId, Label)>,
+    uses: Vec<(SectionId, NameId, Label)>,
 }
 
 #[derive(Debug)]
-struct Part {
+pub struct Part<M> {
     name: String,
     kind: SectionKind,
-    align: u32,
+    pub align: u32,
     group: Option<Group>,
     handlers: bool,
-    code: Assembler,
+    pub code: M,
+    atom: NameId,
     lines: Vec<(u32, u32)>,
 }
 
@@ -136,29 +307,30 @@ struct Term {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Value {
-    constant: i64,
-    plus: Option<NameId>,
-    minus: Option<NameId>,
-    kind: Option<RelocKind>,
+pub struct Value {
+    pub constant: i64,
+    pub plus: Option<NameId>,
+    pub minus: Option<NameId>,
+    pub kind: Option<RelocKind>,
     terms: [Term; 3],
     count: usize,
 }
 
 impl Value {
-    fn is_constant(&self) -> bool {
+    pub fn is_constant(&self) -> bool {
         self.plus.is_none() && self.minus.is_none() && self.count == 0
     }
 }
 
-struct Parser<'a> {
-    text: &'a str,
-    at: usize,
+pub struct Parser<'a, M: Machine> {
+    pub text: &'a str,
+    pub at: usize,
+    pub own: M::Own,
     start: usize,
-    os: Os,
+    pub os: Os,
     syntax: Syntax,
-    parts: Vec<Part>,
-    current: SectionId,
+    pub parts: Vec<Part<M>>,
+    pub current: SectionId,
     previous: SectionId,
     stack: Vec<(SectionId, SectionId)>,
     names: Vec<Name>,
@@ -170,7 +342,7 @@ struct Parser<'a> {
 }
 
 const TOO_MANY: &str = "this expression has too many symbols";
-const CONSTANT: &str = "this needs a constant value";
+pub const CONSTANT: &str = "this needs a constant value";
 
 static REGISTERS: LazyLock<HashMap<String, Register>> = LazyLock::new(|| {
     use Width::*;
@@ -368,9 +540,17 @@ static MNEMONICS: LazyLock<HashMap<String, (Inst, Option<u8>)>> = LazyLock::new(
 });
 
 pub fn assemble(text: &str, syntax: Syntax, os: Os) -> Result<Assembly, Error> {
-    let mut parser = Parser {
+    match syntax {
+        Syntax::Arm64 => run::<arm64::Assembler>(text, syntax, os),
+        _ => run::<Assembler>(text, syntax, os),
+    }
+}
+
+fn run<M: Machine>(text: &str, syntax: Syntax, os: Os) -> Result<Assembly, Error> {
+    let mut parser = Parser::<M> {
         text,
         at: 0,
+        own: M::Own::default(),
         start: 0,
         os,
         syntax,
@@ -395,6 +575,7 @@ pub fn assemble(text: &str, syntax: Syntax, os: Os) -> Result<Assembly, Error> {
         at: parser.start as u32,
         message,
     })? {}
+    M::end(&mut parser);
     parser.finish()
 }
 
@@ -402,13 +583,18 @@ fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'?') || byte >= 0x80
 }
 
-impl<'a> Parser<'a> {
-    fn peek(&mut self) -> Option<u8> {
+impl<'a, M: Machine> Parser<'a, M> {
+    fn mac_arm64(&self) -> bool {
+        self.syntax == Syntax::Arm64 && self.os == Os::MacOs
+    }
+
+    pub fn peek(&mut self) -> Option<u8> {
         let bytes = self.text.as_bytes();
         loop {
             match bytes.get(self.at) {
                 Some(b' ' | b'\t' | b'\r') => self.at += 1,
-                Some(b'#') => self.skip_line(),
+                Some(b'#') if self.syntax != Syntax::Arm64 => self.skip_line(),
+                Some(b';') if self.mac_arm64() => self.skip_line(),
                 Some(b'/') if bytes.get(self.at + 1) == Some(&b'/') => self.skip_line(),
                 Some(b'/') if bytes.get(self.at + 1) == Some(&b'*') => {
                     let rest = &self.text[self.at + 2..];
@@ -424,21 +610,39 @@ impl<'a> Parser<'a> {
         self.at += rest.find('\n').unwrap_or(rest.len());
     }
 
-    fn eat(&mut self, byte: u8) -> bool {
+    pub fn eat(&mut self, byte: u8) -> bool {
         let found = self.peek() == Some(byte);
         self.at += found as usize;
         found
     }
 
-    fn expect(&mut self, byte: u8, message: &'static str) -> Result<(), &'static str> {
+    pub fn expect(&mut self, byte: u8, message: &'static str) -> Result<(), &'static str> {
         if self.eat(byte) { Ok(()) } else { Err(message) }
     }
 
-    fn at_end(&mut self) -> bool {
-        matches!(self.peek(), None | Some(b'\n' | b';'))
+    pub fn at_end(&mut self) -> bool {
+        self.peek().is_none() || self.separator() != 0
     }
 
-    fn word(&mut self) -> Option<&'a str> {
+    fn separator(&mut self) -> usize {
+        match self.peek() {
+            Some(b'\n' | b';') => 1,
+            Some(b'%') if self.mac_arm64() && self.text[self.at..].starts_with("%%") => 2,
+            _ => 0,
+        }
+    }
+
+    fn skip_separators(&mut self) {
+        loop {
+            match self.separator() {
+                0 if self.peek() == Some(b'#') => self.skip_line(),
+                0 => return,
+                length => self.at += length,
+            }
+        }
+    }
+
+    pub fn word(&mut self) -> Option<&'a str> {
         let first = self.peek()?;
         if !word_byte(first)
             || first.is_ascii_digit()
@@ -455,7 +659,7 @@ impl<'a> Parser<'a> {
         Some(word)
     }
 
-    fn name(&mut self) -> Result<String, &'static str> {
+    pub fn name(&mut self) -> Result<String, &'static str> {
         if self.peek() == Some(b'"') {
             let bytes = self.string()?;
             return String::from_utf8(bytes).map_err(|_| "this name is not valid UTF-8");
@@ -468,7 +672,7 @@ impl<'a> Parser<'a> {
                     .bytes()
                     .position(|byte| !word_byte(byte))
                     .unwrap_or(rest.len())];
-                if modifier(part).is_some() {
+                if M::modifier(part).is_some() {
                     break;
                 }
                 name.push('@');
@@ -557,11 +761,12 @@ impl<'a> Parser<'a> {
     }
 
     fn numbered(&mut self, number: u64, count: u32) -> NameId {
-        let text = format!(".L{number}\u{1}{count}");
+        let private = if self.mac_arm64() { "L" } else { ".L" };
+        let text = format!("{private}{number}\u{1}{count}");
         self.intern(&text)
     }
 
-    fn code(&mut self) -> &mut Assembler {
+    pub fn code(&mut self) -> &mut M {
         &mut self.parts[self.current as usize].code
     }
 
@@ -571,6 +776,9 @@ impl<'a> Parser<'a> {
         }
         let label = self.here();
         self.names[name as usize].state = State::Defined(self.current, label);
+        if self.mac_arm64() && !self.names[name as usize].local {
+            self.parts[self.current as usize].atom = name;
+        }
         Ok(())
     }
 
@@ -581,7 +789,7 @@ impl<'a> Parser<'a> {
         label
     }
 
-    fn symbol(&mut self, name: NameId) -> SymbolId {
+    pub fn symbol(&mut self, name: NameId) -> SymbolId {
         let next = self.symbols.len() as SymbolId;
         let symbol = *self.names[name as usize].symbol.get_or_insert(next);
         if symbol == next {
@@ -590,13 +798,17 @@ impl<'a> Parser<'a> {
         symbol
     }
 
-    fn label_for(&mut self, name: NameId) -> Label {
+    pub fn label_for(&mut self, name: NameId) -> Label {
+        let atom = self.parts[self.current as usize].atom;
         let uses = &mut self.names[name as usize].uses;
-        if let Some(&(_, label)) = uses.iter().find(|(section, _)| *section == self.current) {
+        if let Some(&(.., label)) = uses
+            .iter()
+            .find(|used| (used.0, used.1) == (self.current, atom))
+        {
             return label;
         }
         let label = self.parts[self.current as usize].code.label();
-        uses.push((self.current, label));
+        uses.push((self.current, atom, label));
         label
     }
 
@@ -614,16 +826,15 @@ impl<'a> Parser<'a> {
                 align: 1,
                 group,
                 handlers,
-                code: Assembler::default(),
+                code: M::start(),
+                atom: NameId::MAX,
                 lines: Vec::new(),
             });
         }
     }
 
     fn statement(&mut self) -> Result<bool, &'static str> {
-        while matches!(self.peek(), Some(b'\n' | b';')) {
-            self.at += 1;
-        }
+        self.skip_separators();
         let Some(first) = self.peek() else {
             return Ok(false);
         };
@@ -646,7 +857,7 @@ impl<'a> Parser<'a> {
             return Ok(true);
         }
         let mut extra = Extra::default();
-        while self.eat(b'{') {
+        while self.syntax != Syntax::Arm64 && self.eat(b'{') {
             let word = self.word().ok_or("expected an encoding name")?;
             extra.prefer = match word.to_ascii_lowercase().as_str() {
                 "vex" | "vex2" => Prefer::Vex,
@@ -673,7 +884,7 @@ impl<'a> Parser<'a> {
             self.directive(&word.to_ascii_lowercase())?;
         } else {
             self.note_line();
-            self.instruction(word.to_ascii_lowercase(), extra)?;
+            M::instruction(self, word.to_ascii_lowercase(), extra)?;
         }
         if !self.at_end() {
             return Err("unexpected text after this statement");
@@ -684,7 +895,7 @@ impl<'a> Parser<'a> {
     fn note_line(&mut self) {
         let part = &mut self.parts[self.current as usize];
         part.lines
-            .push((part.code.bytes.len() as u32, self.start as u32));
+            .push((part.code.bytes().len() as u32, self.start as u32));
     }
 
     fn set(&mut self, name: &str) -> Result<(), &'static str> {
@@ -722,11 +933,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn expression(&mut self) -> Result<Value, &'static str> {
+    pub fn expression(&mut self) -> Result<Value, &'static str> {
         self.binary(0)
     }
 
-    fn constant(&mut self) -> Result<i64, &'static str> {
+    pub fn constant(&mut self) -> Result<i64, &'static str> {
         let value = self.expression()?;
         if value.is_constant() {
             Ok(value.constant)
@@ -738,11 +949,12 @@ impl<'a> Parser<'a> {
     fn binary(&mut self, least: u8) -> Result<Value, &'static str> {
         let mut left = self.unary()?;
         loop {
-            let Some(first) = self.peek() else {
+            let Some(first) = self.peek().filter(|_| self.separator() == 0) else {
                 return Ok(left);
             };
             let second = self.text.as_bytes().get(self.at + 1).copied();
             let intel = self.syntax == Syntax::Intel;
+            let mac = self.mac_arm64();
             let mut length = 1;
             let mut operator = first;
             if matches!(first, b'<' | b'>') {
@@ -766,13 +978,13 @@ impl<'a> Parser<'a> {
                 };
             }
             let level = match operator {
-                b'+' | b'-' if intel => 5,
+                b'+' | b'-' if intel || mac => 5,
                 b'+' | b'-' => 1,
                 b'|' => 2,
                 b'^' if intel => 3,
                 b'&' if intel => 4,
                 b'^' | b'&' => 2,
-                b'<' | b'>' if intel => 4,
+                b'<' | b'>' if intel || mac => 4,
                 b'*' | b'/' | b'%' | b'<' | b'>' => 6,
                 _ => return Ok(left),
             };
@@ -976,7 +1188,7 @@ impl<'a> Parser<'a> {
         if self.text.as_bytes().get(self.at) == Some(&b'@') {
             self.at += 1;
             let word = self.word().ok_or("expected a relocation name")?;
-            let found = modifier(word).ok_or("this relocation is not supported")?;
+            let found = M::modifier(word).ok_or("this relocation is not supported")?;
             kind = Some(match found {
                 RelocKind::GotLoad32 | RelocKind::ThreadGot32 if self.os == Os::Windows => {
                     RelocKind::Relative32
@@ -1035,7 +1247,9 @@ impl<'a> Parser<'a> {
             ..Value::default()
         })
     }
+}
 
+impl Parser<'_, Assembler> {
     fn register(&mut self) -> Result<Register, &'static str> {
         if self.syntax == Syntax::Att {
             self.expect(b'%', "expected a register")?;
@@ -1098,7 +1312,7 @@ impl<'a> Parser<'a> {
             } else {
                 let operand = match self.syntax {
                     Syntax::Intel => self.intel_operand(first)?,
-                    Syntax::Att => self.att_operand(first)?,
+                    _ => self.att_operand(first)?,
                 };
                 operands.push(operand);
                 self.decorations(&mut operands, &mut extra)?;
@@ -1610,8 +1824,13 @@ impl<'a> Parser<'a> {
         }
         Ok(Operand::Mem(mem))
     }
+}
 
-    fn directive(&mut self, name: &str) -> Result<(), &'static str> {
+impl<M: Machine> Parser<'_, M> {
+    pub fn directive(&mut self, name: &str) -> Result<(), &'static str> {
+        if M::directive(self, name)? {
+            return Ok(());
+        }
         if let Some(rest) = name.strip_prefix(".cfi_") {
             return self.cfi(rest);
         }
@@ -1619,7 +1838,7 @@ impl<'a> Parser<'a> {
             return self.seh(rest);
         }
         match name {
-            ".intel_syntax" | ".att_syntax" => {
+            ".intel_syntax" | ".att_syntax" if self.syntax != Syntax::Arm64 => {
                 self.syntax = if name == ".att_syntax" {
                     Syntax::Att
                 } else {
@@ -1712,9 +1931,7 @@ impl<'a> Parser<'a> {
                 let symbol = self.name()?;
                 let id = self.intern(&symbol);
                 loop {
-                    while matches!(self.peek(), Some(b'\n' | b';')) {
-                        self.at += 1;
-                    }
+                    self.skip_separators();
                     match self.word() {
                         Some(".scl") => {
                             if self.constant()? == 2 {
@@ -1795,7 +2012,7 @@ impl<'a> Parser<'a> {
                                 return Err("this value does not fit");
                             }
                             self.code()
-                                .bytes
+                                .bytes()
                                 .extend_from_slice(&constant.to_le_bytes()[..bytes as usize]);
                         }
                         (Some(name), None) => {
@@ -1837,9 +2054,9 @@ impl<'a> Parser<'a> {
             ".ascii" | ".asciz" | ".string" => {
                 while !self.at_end() {
                     let string = self.string()?;
-                    self.code().bytes.extend_from_slice(&string);
+                    self.code().bytes().extend_from_slice(&string);
                     if name != ".ascii" {
-                        self.code().bytes.push(0);
+                        self.code().bytes().push(0);
                     }
                     if !self.eat(b',') {
                         break;
@@ -1870,7 +2087,9 @@ impl<'a> Parser<'a> {
                 let mut unit = fill.to_le_bytes();
                 unit[4..].fill(0);
                 for _ in 0..count {
-                    self.code().bytes.extend_from_slice(&unit[..size as usize]);
+                    self.code()
+                        .bytes()
+                        .extend_from_slice(&unit[..size as usize]);
                 }
             }
             ".if" | ".ifne" | ".ifeq" | ".ifdef" | ".ifndef" => {
@@ -2142,7 +2361,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "def_cfa" | "offset" | "rel_offset" | "val_offset" => {
-                let register = self.dwarf_register()?;
+                let register = M::dwarf_register(self)?;
                 self.expect(b',', "expected `,`")?;
                 let offset = self.constant()?;
                 match name {
@@ -2153,15 +2372,15 @@ impl<'a> Parser<'a> {
                 }
             }
             "register" => {
-                let register = self.dwarf_register()?;
+                let register = M::dwarf_register(self)?;
                 self.expect(b',', "expected `,`")?;
-                Directive::Register(register, self.dwarf_register()?)
+                Directive::Register(register, M::dwarf_register(self)?)
             }
-            "def_cfa_register" => Directive::DefCfaRegister(self.dwarf_register()?),
-            "restore" => Directive::Restore(self.dwarf_register()?),
-            "undefined" => Directive::Undefined(self.dwarf_register()?),
-            "same_value" => Directive::SameValue(self.dwarf_register()?),
-            "return_column" => Directive::ReturnColumn(self.dwarf_register()?),
+            "def_cfa_register" => Directive::DefCfaRegister(M::dwarf_register(self)?),
+            "restore" => Directive::Restore(M::dwarf_register(self)?),
+            "undefined" => Directive::Undefined(M::dwarf_register(self)?),
+            "same_value" => Directive::SameValue(M::dwarf_register(self)?),
+            "return_column" => Directive::ReturnColumn(M::dwarf_register(self)?),
             "def_cfa_offset" => Directive::DefCfaOffset(self.constant()?),
             "adjust_cfa_offset" => Directive::AdjustCfaOffset(self.constant()?),
             "remember_state" => Directive::RememberState,
@@ -2177,28 +2396,11 @@ impl<'a> Parser<'a> {
                 }
                 Directive::Escape(bytes)
             }
-            _ => return Err("this directive is not supported"),
+            _ => M::cfi(self, name)?,
         };
         let label = self.here();
         self.unwind.push((self.current, label, what));
         Ok(())
-    }
-
-    fn dwarf_register(&mut self) -> Result<u8, &'static str> {
-        if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-            return u8::try_from(self.constant()?).map_err(|_| "unknown register");
-        }
-        if self.syntax == Syntax::Intel {
-            self.eat(b'%');
-        }
-        match self.register()? {
-            Register::Operand(Operand::Reg(reg, Width::Quad)) => {
-                Ok([0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15][reg as usize])
-            }
-            Register::Operand(Operand::Vector(Xmm(number @ 0..16), Length::X)) => Ok(17 + number),
-            Register::Rip => Ok(16),
-            _ => Err("this register cannot be used here"),
-        }
     }
 
     fn seh(&mut self, name: &str) -> Result<(), &'static str> {
@@ -2223,13 +2425,6 @@ impl<'a> Parser<'a> {
                 Directive::SehHandlerData
             }
             "stackalloc" => Directive::SehAlloc(self.constant()?),
-            "pushframe" => {
-                let code = self.eat(b'@');
-                if code && self.word() != Some("code") {
-                    return Err("expected `@code`");
-                }
-                Directive::SehPushFrame { code }
-            }
             "handler" => {
                 let name = self.name()?;
                 let id = self.intern(&name);
@@ -2249,35 +2444,7 @@ impl<'a> Parser<'a> {
                     except,
                 }
             }
-            "pushreg" | "setframe" | "savereg" | "savexmm" => {
-                if self.syntax == Syntax::Intel {
-                    self.eat(b'%');
-                }
-                let register = self.register()?;
-                let offset = if name == "pushreg" {
-                    0
-                } else {
-                    self.expect(b',', "expected `,`")?;
-                    self.constant()?
-                };
-                match (name, register) {
-                    ("pushreg", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
-                        Directive::SehPush(reg)
-                    }
-                    ("setframe", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
-                        Directive::SehSetFrame(reg, offset)
-                    }
-                    ("savereg", Register::Operand(Operand::Reg(reg, Width::Quad))) => {
-                        Directive::SehSave(reg, offset)
-                    }
-                    (
-                        "savexmm",
-                        Register::Operand(Operand::Vector(Xmm(number @ 0..16), Length::X)),
-                    ) => Directive::SehSaveXmm(number, offset),
-                    _ => return Err("this register cannot be used here"),
-                }
-            }
-            _ => return Err("this directive is not supported"),
+            _ => M::seh(self, name)?,
         };
         let label = self.here();
         self.unwind.push((self.current, label, what));
@@ -2322,18 +2489,26 @@ impl<'a> Parser<'a> {
                 State::Undefined => !matches!(name.linkage, None | Some(Linkage::Local)),
                 _ => !name.local,
             };
-            for (section, label) in std::mem::take(&mut self.names[id as usize].uses) {
+            for (section, atom, label) in std::mem::take(&mut self.names[id as usize].uses) {
                 let name = &self.names[id as usize];
+                let mut state = name.state;
+                let mut target = id;
+                while let State::Alias(next, 0) = state {
+                    target = next;
+                    state = self.names[next as usize].state;
+                }
                 let shared = match (self.os, name.linkage) {
+                    (Os::MacOs, _) if self.syntax == Syntax::Arm64 => {
+                        !self.names[target as usize].local && atom != target
+                    }
+                    (Os::Windows, _) if self.syntax == Syntax::Arm64 => {
+                        name.kind == Some(SymbolKind::Function)
+                    }
                     (_, Some(Linkage::Weak)) => true,
                     (Os::Linux, linkage) => !matches!(linkage, None | Some(Linkage::Local)),
                     (Os::MacOs, _) => !name.local,
                     (Os::Windows, _) => name.kind == Some(SymbolKind::Function),
                 };
-                let mut state = name.state;
-                while let State::Alias(next, 0) = state {
-                    state = self.names[next as usize].state;
-                }
                 match state {
                     State::Defined(found, place) if found == section && !shared => {
                         self.parts[section as usize].code.bind_same(label, place);
