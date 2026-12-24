@@ -1,4 +1,6 @@
 mod cargo;
+#[cfg(test)]
+mod compiler;
 mod watch;
 
 use std::process::ExitCode;
