@@ -1,5 +1,7 @@
 pub mod atomic;
 pub mod call;
+#[cfg(test)]
+mod conventions;
 pub mod emit;
 mod encode;
 pub mod features;

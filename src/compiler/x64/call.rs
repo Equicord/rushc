@@ -106,6 +106,7 @@ impl Layout {
             let bytes = param.ty.bytes();
             if positional {
                 used = [at; 2];
+                stack = stack.max(at as u32 * 8);
             }
             let limit = [ints.len(), vectors as usize];
             let fits = match param.pass {

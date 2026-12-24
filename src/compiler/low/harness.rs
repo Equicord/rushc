@@ -21,6 +21,7 @@ pub fn link_and_run(name: &str, object: &Object, driver: &str) -> Vec<u8> {
     if object.os == Os::Windows {
         let program = path.with_extension("exe");
         run(Command::new(std::env::var_os("RUSHC_RUSTC").unwrap())
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["-O", "-Adead_code", "--crate-name", "driver", "-o"])
             .arg(&program)
             .arg(&source)
@@ -35,7 +36,7 @@ pub fn link_and_run(name: &str, object: &Object, driver: &str) -> Vec<u8> {
         }
     } else {
         let script = format!(
-            "cd {} && rustc -O -Adead_code --crate-name driver -o {name}.elf {name}.rs -Clink-arg={name}.o && ./{name}.elf {name}.out",
+            "cd {} && RUSTC_BOOTSTRAP=1 rustc -O -Adead_code --crate-name driver -o {name}.elf {name}.rs -Clink-arg={name}.o && ./{name}.elf {name}.out",
             mounted(folder)
         );
         let distribution = std::env::var("RUSHC_WSL").unwrap();
