@@ -14,7 +14,8 @@ use std::process::Command;
 
 pub fn query(args: Vec<OsString>) -> Result<bool, String> {
     let triple = super::host()?;
-    let (target, cfg) = super::configuration(triple)?;
+    let (target, cfg) =
+        super::configuration(triple, env::var_os("RUSHC_NATIVE_RELEASE").is_some())?;
     let os = target.os;
     if args
         .iter()
@@ -125,20 +126,29 @@ struct Dependency {
 pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
     let started = std::time::Instant::now();
     if args.iter().any(|a| {
-        !matches!(a.as_str(), "--locked" | "--offline" | "--frozen") && !a.starts_with("--package=")
+        !matches!(
+            a.as_str(),
+            "--locked" | "--offline" | "--frozen" | "--release"
+        ) && !a.starts_with("--package=")
     }) {
         return Err(
-            "native workspace supports --package=NAME, --locked, --offline or --frozen".into(),
+            "native workspace supports --package=NAME, --release, --locked, --offline or --frozen"
+                .into(),
         );
     }
     let triple = super::host()?;
-    let (target, cfg) = super::configuration(triple)?;
+    let release = args.iter().any(|a| a == "--release");
+    let (target, cfg) = super::configuration(triple, release)?;
     let sysroot = super::sysroot()?;
     let manifest = std::path::absolute(manifest).map_err(|e| e.to_string())?;
     let out = manifest
         .parent()
         .ok_or("invalid manifest path")?
-        .join("target/rushc-native");
+        .join(if release {
+            "target/rushc-native/release"
+        } else {
+            "target/rushc-native"
+        });
     let bundled = sysroot
         .join("bin")
         .join(format!("cargo{}", consts::EXE_SUFFIX));
@@ -148,6 +158,11 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
         PathBuf::from("cargo")
     };
     let mut cargo = Command::new(&cargo_path);
+    if release {
+        cargo.env("RUSHC_NATIVE_RELEASE", "1");
+    } else {
+        cargo.env_remove("RUSHC_NATIVE_RELEASE");
+    }
     cargo.args([
         "build",
         "--unit-graph",
@@ -168,6 +183,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
         .args(args)
         .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_PROFILE_DEV_PANIC", "abort")
+        .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
         .env("RUSTC", env::current_exe().map_err(|e| e.to_string())?)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -238,6 +254,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
         );
     }
     let mut hash = DefaultHasher::new();
+    release.hash(&mut hash);
     result.stdout.hash(&mut hash);
     metadata.hash(&mut hash);
     sysroot.hash(&mut hash);
@@ -277,6 +294,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                 frontend: Frontend::default(),
                 root: 0,
                 restored: false,
+                release,
                 target,
                 cfg,
                 out,
@@ -375,6 +393,7 @@ struct Graph {
     frontend: Frontend,
     root: usize,
     restored: bool,
+    release: bool,
     target: Target,
     cfg: Vec<String>,
     out: PathBuf,
@@ -537,7 +556,9 @@ impl Graph {
         let start = std::time::Instant::now();
         let mut program = Program::new(Solver::new(&mut self.frontend.session), id);
         let indexed = start.elapsed();
-        program.checked.insert(id);
+        if !self.release {
+            program.checked.insert(id);
+        }
         let mut output = codegen::generate(
             &mut program,
             Target {
@@ -547,13 +568,14 @@ impl Graph {
             !shared,
             (dest.parent() == Some(&self.out))
                 .then(|| (dest.with_added_extension("code"), self.stamp)),
+            self.release,
         )
         .map_err(|e| format!("{}: {e}", dest.display()))?;
         output
             .libraries
             .extend(self.frontend.links[&id].iter().cloned());
         let emitted = start.elapsed();
-        if !link_object(output, dest, shared, &self.frontend.search)? {
+        if !link_object(output, dest, shared, &self.frontend.search, self.release)? {
             return Err("native link failed".into());
         }
         if env::var_os("RUSHC_TIMINGS").is_some() {
@@ -750,6 +772,11 @@ impl Graph {
                 }
             }
             let mut cmd = Command::new(&exe);
+            if self.release {
+                cmd.env("RUSHC_NATIVE_RELEASE", "1");
+            } else {
+                cmd.env_remove("RUSHC_NATIVE_RELEASE");
+            }
             for dep in &self.units[run].dependencies {
                 if let Some(data) = self.frontend.metadata.get(&dep.index) {
                     cmd.envs(data.iter().map(|(k, v)| (k, v)));
@@ -780,9 +807,9 @@ impl Graph {
                 .env("RUSHC_CARGO_QUERY", "1")
                 .env("TARGET", self.triple)
                 .env("HOST", self.triple)
-                .env("OPT_LEVEL", "0")
-                .env("DEBUG", "true")
-                .env("PROFILE", "debug")
+                .env("OPT_LEVEL", if self.release { "3" } else { "0" })
+                .env("DEBUG", if self.release { "false" } else { "true" })
+                .env("PROFILE", if self.release { "release" } else { "debug" })
                 .env(
                     "NUM_JOBS",
                     std::thread::available_parallelism()

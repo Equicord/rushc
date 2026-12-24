@@ -508,6 +508,46 @@ fn main() -> i32 {{
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && !log.contains("Reused"), "{log}");
     assert_eq!(Command::new(exe).status().unwrap().code(), Some(7));
+    fs::write(
+        dir.join("build.rs"),
+        r#"fn main() {
+            assert_eq!(std::env::var("PROFILE").unwrap(), "release");
+            assert_eq!(std::env::var("OPT_LEVEL").unwrap(), "3");
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        r#"fn increment(x: u8) -> u8 { x + 1 }
+        fn main() -> i32 {
+            assert!(!cfg!(debug_assertions));
+            assert_eq!(increment(255), 0);
+            19
+        }"#,
+    )
+    .unwrap();
+    let output = compile.arg("--release").output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && !log.contains("Fresh"), "{log}");
+    let bin = format!("test-app{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(
+        Command::new(target.join("release").join(&bin))
+            .status()
+            .unwrap()
+            .code(),
+        Some(19)
+    );
+    assert_eq!(
+        Command::new(target.join(bin)).status().unwrap().code(),
+        Some(7)
+    );
+    let output = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && log.contains("Fresh test-app"),
+        "{log}"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

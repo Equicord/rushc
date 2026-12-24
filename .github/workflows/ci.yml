@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -44,7 +45,7 @@ jobs:
       - run: cargo test --locked --test native -- --ignored
       - run: cargo run --locked -- run -- --version
       - run: cargo run --locked -- release
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           root=$(rustc --print sysroot | tr '\\' '/')
@@ -57,9 +58,68 @@ jobs:
           cp -R "$root/share/doc/cargo" bundle/share/doc/
           cp -R "$root/share/doc/rust/"{licenses,COPYRIGHT-library.html} bundle/share/doc/rust/
           tar -czf rushc-${{ matrix.target }}.tar.gz -C bundle .
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rushc-${{ matrix.target }}
           path: rushc-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Equicord/Equicord-2
+          ref: fb41c8175dc743a110800617f4cda4317dcdf439
+          path: equicord
+          persist-credentials: false
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 12
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Build Equicord with the packaged compiler
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        working-directory: equicord
+        shell: bash
+        run: |
+          mkdir ../installed
+          tar -xzf ../rushc-${{ matrix.target }}.tar.gz -C ../installed
+          pnpm --dir plugins install --frozen-lockfile
+          pnpm --dir plugins run bundle
+          mkdir -p crates/equicord-loader/src/bin
+          cp ../tests/fixtures/plugins.rs crates/equicord-loader/src/bin/plugin-smoke.rs
+          export RUSTC=missing-rustc
+          ../installed/bin/rushc native --manifest-path Cargo.toml --locked --release
+          target/rushc-native/release/plugin-smoke
+          ../installed/bin/rushc native --manifest-path Cargo.toml --locked --release --offline 2>&1 | tee rebuild.log
+          test "$(grep -c 'Fresh ' rebuild.log)" = 3
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish verified archives
+        run: |
+          gh run download "$GITHUB_RUN_ID" --pattern 'rushc-*' --dir archives
+          cd archives
+          mv rushc-*/*.tar.gz .
+          node --input-type=module <<'JS'
+          import { createHash } from "crypto";
+          import { readdirSync, readFileSync, writeFileSync } from "fs";
+          const archives = {};
+          for (const name of readdirSync(".").filter(name => name.endsWith(".tar.gz"))) {
+              archives[name] = createHash("sha256").update(readFileSync(name)).digest("hex");
+          }
+          if (Object.keys(archives).length !== 6) throw new Error("Expected six Rushc archives");
+          writeFileSync("rushc.json", JSON.stringify({ version: process.env.GITHUB_REF_NAME, archives }, null, 2) + "\n");
+          JS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes rushc.json *.tar.gz

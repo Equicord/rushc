@@ -185,6 +185,8 @@ struct File {
     base: u32,
     path: PathBuf,
     text: String,
+    #[serde(skip)]
+    newlines: std::cell::OnceCell<Vec<u32>>,
 }
 
 #[derive(Debug)]
@@ -329,13 +331,17 @@ impl Session {
     pub fn position(&self, at: u32) -> Option<(&FilePath, usize, usize)> {
         let index = self.files.partition_point(|file| file.base <= at);
         let file = &self.files[index.checked_sub(1)?];
-        let before = &file.text[..(at - file.base) as usize];
-        let line = before.rfind('\n').map_or(0, |end| end + 1);
-        Some((
-            &file.path,
-            before.matches('\n').count() + 1,
-            before[line..].chars().count() + 1,
-        ))
+        let offset = at - file.base;
+        let newlines = file.newlines.get_or_init(|| {
+            file.text
+                .match_indices('\n')
+                .map(|(i, _)| i as u32)
+                .collect()
+        });
+        let line = newlines.partition_point(|&i| i < offset);
+        let start = if line == 0 { 0 } else { newlines[line - 1] + 1 };
+        let col = file.text[start as usize..offset as usize].chars().count();
+        Some((&file.path, line + 1, col + 1))
     }
 
     pub fn location(&self, at: u32) -> String {
@@ -501,6 +507,7 @@ impl Session {
             base,
             path: path.into(),
             text,
+            newlines: Default::default(),
         });
         match found {
             Ok(mut tokens) => {

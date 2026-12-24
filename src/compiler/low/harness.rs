@@ -90,6 +90,38 @@ fn mounted(path: &Path) -> String {
     format!("/mnt/{}{rest}", drive.to_lowercase())
 }
 
+#[test]
+fn constant_folding_preserves_results() {
+    let options = Options {
+        os: Os::Linux,
+        size: 40,
+        vector_bytes: 16,
+        floats: true,
+        unwinding: false,
+        merge: true,
+    };
+    let mut changed = false;
+    for seed in 1..=128 {
+        let mut random = Random(seed);
+        let mut program = program(&mut random, options);
+        let blob: Vec<u8> = (0..BLOB_SIZE).map(|_| random.next() as u8).collect();
+        let args = [[interpret::BLOB as u64, 0, 0, 0, 0, 0, 0, 0]];
+        let mut original = Machine::new(&program, &blob);
+        let expected = original.call(0, &args);
+        let memory = original.memory;
+        for function in &mut program.functions {
+            let insts = function.insts.clone();
+            function.fold_constants();
+            function.check().unwrap();
+            changed |= function.insts != insts;
+        }
+        let mut folded = Machine::new(&program, &blob);
+        assert_eq!(folded.call(0, &args), expected, "seed {seed}");
+        assert_eq!(folded.memory, memory, "seed {seed}");
+    }
+    assert!(changed);
+}
+
 pub fn compare(name: &str, target: &Target, options: Options, count: u64, compile: Compile) {
     let mut unit = Unit::new(*target);
     if options.merge {

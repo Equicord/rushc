@@ -33,6 +33,8 @@ Use a parameterless `fn main()` for an executable, or export functions with `#[u
 
 For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path Cargo.toml --locked`. Add `--package=NAME` to select one package. Outputs go in `target/rushc-native` beside the manifest. Windows raw DLL imports require `llvm-dlltool`.
 
+`rushc native --manifest-path Cargo.toml --locked --release` writes to `target/rushc-native/release`. It disables debug assertions and ordinary runtime overflow checks, folds integer constants, asks C build scripts for optimization level 3 and enables dead stripping at link time. This experimental profile has fixed settings. It does not implement Cargo's LTO or all project profile overrides.
+
 Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse parsed and resolved dependencies, the compiled build script and machine code for unchanged functions. It reruns the target's build script and checks the target again. A changed dependency invalidates the target's whole dependency snapshot.
 
 Set `RUSHC_TIMINGS=1` to print stage timings and reuse counts. Dependency snapshots can take hundreds of MiB per target. Removing `target/rushc-native` clears the native cache.
@@ -41,7 +43,9 @@ Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answ
 
 Building Rushc itself uses rustc. Once built, `rushc native` needs the Rust library sources and, for workspaces, Cargo. It looks for `lib/rustlib/src/rust/library` and `bin/cargo` under `RUSHC_SYSROOT`, then beside a bundled `bin/rushc`, then in the toolchain selected by rustup. To use a local build without installing it, run `cargo build --release --locked` and put `target/release` first on your PATH.
 
-On `v*` tags, CI packages `rushc-<target>.tar.gz` for x64 and ARM64 on Windows, Linux and macOS. Extract the archive and put its `bin` directory first on your PATH. Keep the adjacent `lib` directory in place. The archive includes Cargo and the library sources. Other Rushc commands still need a Rust toolchain.
+Run the CI workflow manually to test all six archives without publishing. Each runner builds a pinned Equicord checkout twice with the extracted compiler and checks plugin registration in isolated QuickJS contexts. On a `v*` tag push, successful checks publish the archives and their SHA-256 hashes in `rushc.json` to GitHub Releases.
+
+Extract `rushc-<target>.tar.gz` for x64 or ARM64 on Windows, Linux or macOS and put its `bin` directory first on your PATH. Keep the adjacent `lib` directory in place. The archive includes Cargo and the library sources. Other Rushc commands still need a Rust toolchain.
 
 Native mode is experimental. It uses aborting panics, traps on failed assertions and checked overflow, and lacks full borrow checking and general procedural macro support. A successful link does not establish runtime compatibility.
 

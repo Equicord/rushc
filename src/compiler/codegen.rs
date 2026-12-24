@@ -67,6 +67,8 @@ struct Module<'a, 's> {
     symbols: Map<(Source, Args), SymbolId>,
     vtables: Map<(Ty, Ty), SymbolId>,
     constants: Map<Const, SymbolId>,
+    locations: Map<u32, SymbolId>,
+    signatures: Map<(ItemId, Args), Signature>,
     helpers: Map<String, SymbolId>,
     allocator: Map<String, ItemId>,
     output: NativeObject,
@@ -245,6 +247,9 @@ impl Module<'_, '_> {
     }
 
     fn signature(&mut self, item: ItemId, args: Args) -> Result<Signature> {
+        if let Some(sig) = self.signatures.get(&(item, args)) {
+            return Ok(sig.clone());
+        }
         let sig = self.program.solver.fn_item_sig(FnItem::Fn(item), args);
         let mut abi = self.abi(sig, self.entry == Some(item))?;
         if abi.convention == Convention::Rust
@@ -256,6 +261,7 @@ impl Module<'_, '_> {
         {
             abi.params.push(self.param(Ty::USIZE())?);
         }
+        self.signatures.insert((item, args), abi.clone());
         Ok(abi)
     }
 
@@ -740,6 +746,7 @@ pub fn generate(
     target: low::Target,
     link: bool,
     cache: Option<(std::path::PathBuf, u64)>,
+    release: bool,
 ) -> Result<NativeObject> {
     let root = program.solver.types.session.crates[program.krate as usize].root;
     let mut module = Module {
@@ -750,6 +757,8 @@ pub fn generate(
         symbols: Map::default(),
         vtables: Map::default(),
         constants: Map::default(),
+        locations: Map::default(),
+        signatures: Map::default(),
         helpers: Map::default(),
         allocator: Map::default(),
         output: NativeObject::default(),
@@ -1276,9 +1285,12 @@ pub fn generate(
             if let Some(start) = start {
                 lowering += start.elapsed();
             }
-            let function = lower.function;
+            let mut function = lower.function;
             diagnostics(module.program.solver.types.session)?;
             function.check().map_err(|e| format!("{name}: {e}"))?;
+            if release {
+                function.fold_constants();
+            }
             backend.submit(&mut module.unit, symbol, function, name)?;
             compiled_count += 1;
             Ok(())
@@ -3465,53 +3477,65 @@ ret"
         if let Some(reg) = self.caller {
             return Ok(Value::Reg(reg));
         }
-        let types = &mut self.module.program.solver.types;
-        let item = types
-            .lang("panic_location")
-            .ok_or("missing panic location type")?;
-        let ty = Ty::new(TyKind::Adt(item, types.identity(item)));
-        let session = &types.session;
-        let at = session.cause(span.at, span.mark);
-        let (file, line, col) = session.position(at).ok_or("missing caller location")?;
-        let mut file = file.to_string_lossy().into_owned().into_bytes();
-        let len = file.len() as u64;
-        file.push(0);
-        let layout = self.layout(ty)?;
-        let path = format!("rushc_path_{}", self.module.literals);
-        let location = format!("rushc_location_{}", self.module.literals);
-        self.module.literals += 1;
-        let path = self
+        let at = self
             .module
-            .unit
-            .symbol(&path, Linkage::Local, SymbolKind::Data);
-        self.module
-            .unit
-            .data(path, SectionKind::ReadOnly, 1, file, &[], None);
-        let symbol = self
-            .module
-            .unit
-            .symbol(&location, Linkage::Local, SymbolKind::Data);
-        let mut data = vec![0; layout.size as usize];
-        let offset = layout.offset(0) as usize;
-        data[offset + 8..offset + 16].copy_from_slice(&len.to_le_bytes());
-        for (index, value) in [(1, line), (2, col)] {
-            let offset = layout.offset(index) as usize;
-            data[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
-        }
-        let reference = low::Reference {
-            at: offset as u32,
-            kind: object::RelocKind::Absolute64,
-            to: low::Referent::Symbol(path),
-            addend: 0,
+            .program
+            .solver
+            .types
+            .session
+            .cause(span.at, span.mark);
+        let symbol = if let Some(&symbol) = self.module.locations.get(&at) {
+            symbol
+        } else {
+            let types = &mut self.module.program.solver.types;
+            let item = types
+                .lang("panic_location")
+                .ok_or("missing panic location type")?;
+            let ty = Ty::new(TyKind::Adt(item, types.identity(item)));
+            let session = &types.session;
+            let (file, line, col) = session.position(at).ok_or("missing caller location")?;
+            let mut file = file.to_string_lossy().into_owned().into_bytes();
+            let len = file.len() as u64;
+            file.push(0);
+            let layout = self.layout(ty)?;
+            let path = format!("rushc_path_{}", self.module.literals);
+            let location = format!("rushc_location_{}", self.module.literals);
+            self.module.literals += 1;
+            let path = self
+                .module
+                .unit
+                .symbol(&path, Linkage::Local, SymbolKind::Data);
+            self.module
+                .unit
+                .data(path, SectionKind::ReadOnly, 1, file, &[], None);
+            let symbol = self
+                .module
+                .unit
+                .symbol(&location, Linkage::Local, SymbolKind::Data);
+            let mut data = vec![0; layout.size as usize];
+            let offset = layout.offset(0) as usize;
+            data[offset + 8..offset + 16].copy_from_slice(&len.to_le_bytes());
+            for (index, value) in [(1, line), (2, col)] {
+                let offset = layout.offset(index) as usize;
+                data[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+            }
+            let reference = low::Reference {
+                at: offset as u32,
+                kind: object::RelocKind::Absolute64,
+                to: low::Referent::Symbol(path),
+                addend: 0,
+            };
+            self.module.unit.data(
+                symbol,
+                SectionKind::ReadOnlyWithRelocs,
+                layout.align as u32,
+                data,
+                &[reference],
+                None,
+            );
+            self.module.locations.insert(at, symbol);
+            symbol
         };
-        self.module.unit.data(
-            symbol,
-            SectionKind::ReadOnlyWithRelocs,
-            layout.align as u32,
-            data,
-            &[reference],
-            None,
-        );
         let out = self.reg(Type::I64);
         self.function.insts.push(Inst::Address {
             out,

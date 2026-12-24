@@ -839,6 +839,54 @@ impl Addr {
 }
 
 impl Function {
+    pub fn fold_constants(&mut self) {
+        let mut known = vec![None; self.regs.len()];
+        for (id, block) in self.blocks.iter().enumerate() {
+            for i in block.range() {
+                let inst = self.insts[i];
+                let bits = |value| match value {
+                    Value::Reg(r) => known[r as usize].and_then(|(b, n)| (b == id).then_some(n)),
+                    Value::Bits(n) => Some(n),
+                };
+                let folded = match inst {
+                    Inst::Copy { out, value } => bits(value).map(|n| (out, n)),
+                    Inst::Binary {
+                        out,
+                        left,
+                        right,
+                        op,
+                    } => bits(left).zip(bits(right)).and_then(|(a, b)| {
+                        Some((
+                            out,
+                            match op {
+                                Binary::Add => a.wrapping_add(b),
+                                Binary::Sub => a.wrapping_sub(b),
+                                Binary::Mul => a.wrapping_mul(b),
+                                Binary::And => a & b,
+                                Binary::Or => a | b,
+                                Binary::Xor => a ^ b,
+                                _ => return None,
+                            },
+                        ))
+                    }),
+                    _ => None,
+                };
+                if let Some((out, n)) = folded
+                    && self.regs[out as usize].is_int()
+                {
+                    let value = n & (u64::MAX >> (64 - self.regs[out as usize].bytes() * 8));
+                    known[out as usize] = Some((id, value));
+                    self.insts[i] = Inst::Copy {
+                        out,
+                        value: Value::Bits(value),
+                    };
+                } else {
+                    self.defs(&inst, |r| known[r as usize] = None);
+                }
+            }
+        }
+    }
+
     pub fn uses(&self, inst: &Inst, mut visit: impl FnMut(Reg)) {
         let visit = &mut visit;
         let mut values = |values: &[Value]| {

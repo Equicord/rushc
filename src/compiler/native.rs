@@ -59,7 +59,7 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
     if link && triple != host {
         return Err("use --emit=obj for a different target".into());
     }
-    let (target, cfg) = configuration(triple)?;
+    let (target, cfg) = configuration(triple, false)?;
     let sysroot = match options.sysroot.clone() {
         Some(p) => p,
         None => sysroot()?,
@@ -105,7 +105,7 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
             diagnostics(&session)?;
             let mut program = Program::new(Solver::new(&mut session), krate);
             program.checked.insert(krate);
-            codegen::generate(&mut program, target, link, None)
+            codegen::generate(&mut program, target, link, None, false)
         })
         .map_err(|e| e.to_string())?
         .join()
@@ -114,7 +114,7 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
         fs::write(&dest, bytes.bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
         return Ok(true);
     }
-    link_object(bytes, dest, false, &[])
+    link_object(bytes, dest, false, &[], false)
 }
 
 fn host() -> Result<&'static str, String> {
@@ -167,7 +167,7 @@ fn sysroot() -> Result<PathBuf, String> {
     Ok(sysroot)
 }
 
-fn configuration(triple: &str) -> Result<(Target, Vec<String>), String> {
+fn configuration(triple: &str, release: bool) -> Result<(Target, Vec<String>), String> {
     let (cpu, system) = triple.split_once('-').ok_or("invalid target triple")?;
     let arch = match cpu {
         "x86_64" => Arch::X64,
@@ -188,11 +188,12 @@ fn configuration(triple: &str) -> Result<(Target, Vec<String>), String> {
         format!("target_vendor={vendor:?}"),
         format!("target_object_format={format:?}"),
     ];
+    if !release {
+        cfg.extend(["debug_assertions", "overflow_checks", "ub_checks"].map(String::from));
+    }
     cfg.extend(
         [
-            "debug_assertions",
             "fmt_debug=\"full\"",
-            "overflow_checks",
             "panic=\"abort\"",
             "relocation_model=\"pic\"",
             "target_abi=\"\"",
@@ -205,7 +206,6 @@ fn configuration(triple: &str) -> Result<(Target, Vec<String>), String> {
             "target_has_reliable_f128",
             "target_has_reliable_f16",
             "target_has_reliable_f16_math",
-            "ub_checks",
         ]
         .map(String::from),
     );
@@ -246,6 +246,7 @@ fn link_object(
     dest: PathBuf,
     shared: bool,
     search: &[String],
+    release: bool,
 ) -> Result<bool, String> {
     let dir = std::env::temp_dir().join(format!("rushc-link-{}", std::process::id()));
     fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -264,6 +265,13 @@ fn link_object(
         }
         if shared {
             cc.arg("-shared");
+        }
+        if release {
+            cc.arg(match env::consts::OS {
+                "windows" => "-Wl,/OPT:REF",
+                "macos" => "-Wl,-dead_strip",
+                _ => "-Wl,--gc-sections",
+            });
         }
         cc.arg(&object);
         for path in search {
