@@ -1,7 +1,7 @@
 use super::lexer::Kind;
 use super::token::{Name, Symbol};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Range {
     pub start: u32,
     pub end: u32,
@@ -132,6 +132,7 @@ pub struct GenericParam {
     pub attrs: Vec<Attr>,
     pub name: Name,
     pub kind: GenericKind,
+    pub span: Range,
 }
 
 #[derive(Debug)]
@@ -145,6 +146,7 @@ pub enum GenericKind {
 pub struct Generics {
     pub params: Vec<GenericParam>,
     pub clauses: Vec<Clause>,
+    pub clause_span: Range,
 }
 
 #[derive(Debug)]
@@ -377,7 +379,7 @@ pub enum ItemKind {
     Fn(Box<Fn>),
     Mod(Option<Vec<Item>>),
     Extern(Option<Symbol>, Vec<Item>),
-    GlobalType {
+    TypeAlias {
         generics: Generics,
         bounds: Vec<Bound>,
         ty: Option<Type>,
@@ -462,6 +464,7 @@ pub struct Field {
     pub name: Name,
     pub ty: Type,
     pub default: Option<Expr>,
+    pub span: Range,
 }
 
 #[derive(Debug)]

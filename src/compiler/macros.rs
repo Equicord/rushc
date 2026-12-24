@@ -12,7 +12,7 @@ pub struct Marks {
 }
 
 impl Marks {
-    fn apply(&mut self, mark: u32, expansion: u32) -> u32 {
+    pub fn apply(&mut self, mark: u32, expansion: u32) -> u32 {
         *self.ids.entry((mark, expansion)).or_insert_with(|| {
             self.parents.push((mark, expansion));
             self.parents.len() as u32

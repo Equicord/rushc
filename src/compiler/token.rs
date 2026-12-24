@@ -53,6 +53,12 @@ words! {
     USIZE "usize" ENV "env" PROC_MACRO "proc_macro" PROC_MACRO_DERIVE "proc_macro_derive"
     PROC_MACRO_ATTRIBUTE "proc_macro_attribute"
     LOCAL_INNER_MACROS "local_inner_macros" RECURSION_LIMIT "recursion_limit" EMPTY ""
+    LANG "lang" PANIC_HANDLER "panic_handler" PANIC_IMPL "panic_impl" DERIVE "derive"
+    ALLOW_INTERNAL_UNSTABLE "allow_internal_unstable" EDITION_PANIC "edition_panic"
+    RUSTC_MACRO_TRANSPARENCY "rustc_macro_transparency" CLONE_TRAIT "Clone" COPY_TRAIT "Copy"
+    DEBUG_TRAIT "Debug" DEFAULT_TRAIT "Default" EQ_TRAIT "Eq" HASH_TRAIT "Hash" ORD_TRAIT "Ord"
+    PARTIAL_EQ_TRAIT "PartialEq" PARTIAL_ORD_TRAIT "PartialOrd" REPR "repr" PACKED "packed" DERIVE_CRATE "__derive_crate"
+    CONST_PARAM_TY "ConstParamTy"
 }
 
 impl Symbol {

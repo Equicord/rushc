@@ -12,8 +12,8 @@ pub type ModuleId = u32;
 pub type ItemId = u32;
 pub type MacroId = u32;
 pub type CrateId = u32;
-type ScopeId = u32;
-type BufferId = u32;
+pub type ScopeId = u32;
+pub type BufferId = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Space {
@@ -53,20 +53,28 @@ pub struct Module {
     pub krate: CrateId,
     pub name: Symbol,
     pub item: Option<ItemId>,
+    pub is_block: bool,
     pub names: HashMap<(Space, Symbol), Entry>,
     importers: Vec<(ModuleId, Reach)>,
 }
 
 pub struct ItemData {
-    pub item: Item,
+    pub item: Rc<Item>,
+    pub metas: Vec<Range>,
     pub buffer: BufferId,
     pub module: ModuleId,
     pub scope: ScopeId,
+    pub parent: Option<ItemId>,
+    pub members: Vec<ItemId>,
+    pub inner: Option<ModuleId>,
 }
 
 struct MacroData {
     name: Symbol,
     krate: CrateId,
+    module: ModuleId,
+    opaque: bool,
+    edition_panic: bool,
     buffer: BufferId,
     params: Option<Range>,
     body: Range,
@@ -98,7 +106,7 @@ enum Scope {
 }
 
 #[derive(Clone)]
-struct Place {
+pub struct Place {
     file_dir: PathBuf,
     own_dir: PathBuf,
     inline: bool,
@@ -135,10 +143,21 @@ struct Call {
     slot: usize,
     place: Place,
     depth: u32,
+    owner: Option<ItemId>,
 }
 
-struct Expansion {
-    krate: CrateId,
+struct Derive {
+    item: ItemId,
+    path: Vec<Name>,
+    global: bool,
+    at: u32,
+    place: Place,
+}
+
+pub struct Expansion {
+    pub id: MacroId,
+    pub krate: CrateId,
+    pub call_mark: u32,
     local_inner: bool,
 }
 
@@ -162,10 +181,10 @@ pub enum Miss {
 #[derive(Default)]
 pub struct Session {
     pub interner: Interner,
-    marks: Marks,
+    pub marks: Marks,
     files: Vec<File>,
-    buffers: Vec<Rc<[Token]>>,
-    expansions: Vec<Expansion>,
+    pub buffers: Vec<Rc<[Token]>>,
+    pub expansions: Vec<Expansion>,
     pub crates: Vec<Crate>,
     pub modules: Vec<Module>,
     pub items: Vec<ItemData>,
@@ -174,6 +193,8 @@ pub struct Session {
     slots: Vec<Option<ScopeId>>,
     imports: Vec<Import>,
     calls: Vec<Call>,
+    derives: Vec<Derive>,
+    pub lang: HashMap<Symbol, Res>,
     pub problems: Vec<Problem>,
     fallback: bool,
 }
@@ -237,7 +258,7 @@ impl Session {
         format!("{}:{line}", file.path.display())
     }
 
-    fn problem(&mut self, at: u32, message: impl Into<String>) {
+    pub fn problem(&mut self, at: u32, message: impl Into<String>) {
         self.problems.push(Problem {
             at,
             message: message.into(),
@@ -276,7 +297,7 @@ impl Session {
         }
     }
 
-    fn buffer(&mut self, tokens: Vec<Token>) -> BufferId {
+    pub fn buffer(&mut self, tokens: Vec<Token>) -> BufferId {
         self.buffers.push(tokens.into());
         self.buffers.len() as u32 - 1
     }
@@ -430,13 +451,42 @@ impl Session {
             krate,
             name,
             item,
+            is_block: false,
             names: HashMap::new(),
             importers: Vec::new(),
         });
         self.modules.len() as ModuleId - 1
     }
 
-    fn string(&self, token: Option<&Token>) -> Option<String> {
+    pub fn block_module(&mut self, parent: ModuleId) -> ModuleId {
+        let krate = self.modules[parent as usize].krate;
+        let id = self.module(Some(parent), krate, word::EMPTY, None);
+        self.modules[id as usize].is_block = true;
+        id
+    }
+
+    pub fn normal(&self, mut module: ModuleId) -> ModuleId {
+        while self.modules[module as usize].is_block {
+            module = self.modules[module as usize].parent.unwrap();
+        }
+        module
+    }
+
+    fn learn_lang(&mut self, tokens: &[Token], metas: &[Range], res: Res) {
+        for meta in metas {
+            let meta = &tokens[meta.start as usize..meta.end as usize];
+            if meta[0].symbol == word::LANG
+                && let Some(name) = self.string(meta.last())
+            {
+                let name = self.interner.intern(&name);
+                self.lang.insert(name, res);
+            } else if meta[0].symbol == word::PANIC_HANDLER {
+                self.lang.insert(word::PANIC_IMPL, res);
+            }
+        }
+    }
+
+    pub fn string(&self, token: Option<&Token>) -> Option<String> {
         token
             .filter(|token| token.kind == Kind::Str)
             .and_then(|token| unquote(self.interner.text(token.symbol)))
@@ -687,7 +737,7 @@ impl Session {
         self.define(module, space, name, entry);
     }
 
-    fn collect(
+    pub fn collect(
         &mut self,
         items: Vec<Item>,
         buffer: BufferId,
@@ -834,6 +884,11 @@ impl Session {
                     self.macros.push(MacroData {
                         name,
                         krate,
+                        module,
+                        opaque: false,
+                        edition_panic: meta(word::ALLOW_INTERNAL_UNSTABLE).is_some_and(|meta| {
+                            meta.iter().any(|token| token.symbol == word::EDITION_PANIC)
+                        }),
                         buffer,
                         params: None,
                         body: *body,
@@ -855,6 +910,11 @@ impl Session {
                     self.macros.push(MacroData {
                         name,
                         krate,
+                        module,
+                        opaque: meta(word::RUSTC_MACRO_TRANSPARENCY).is_none(),
+                        edition_panic: meta(word::ALLOW_INTERNAL_UNSTABLE).is_some_and(|meta| {
+                            meta.iter().any(|token| token.symbol == word::EDITION_PANIC)
+                        }),
                         buffer,
                         params: *params,
                         body: *body,
@@ -880,6 +940,7 @@ impl Session {
                         slot: self.slots.len(),
                         place: place.clone(),
                         depth,
+                        owner: None,
                     };
                     self.slots.push(None);
                     self.scopes.push(Scope::Pending(call.slot));
@@ -892,32 +953,26 @@ impl Session {
                     continue;
                 }
                 ItemKind::Extern(_, inner) => {
-                    for foreign in std::mem::take(inner) {
-                        if self.metas(krate, &tokens, &foreign.attrs).is_none() {
-                            continue;
-                        }
-                        let space = match foreign.kind {
-                            ItemKind::Fn(_) | ItemKind::Static { .. } => Space::Values,
-                            ItemKind::GlobalType { .. } => Space::Types,
-                            _ => {
-                                let at = tokens[foreign.at as usize].start;
-                                self.problem(at, "this can't be in an extern block yet");
-                                continue;
-                            }
-                        };
-                        let id = self.items.len() as ItemId;
-                        let reach = self.reach(module, &foreign.vis);
-                        self.declare(module, space, foreign.name.text, Res::Item(id), reach);
-                        self.items.push(ItemData {
-                            item: foreign,
-                            buffer,
-                            module,
-                            scope,
-                        });
-                    }
+                    let inner = std::mem::take(inner);
+                    self.push(item, metas, buffer, module, scope, None);
+                    self.members(inner, buffer, module, scope, place, depth, id);
                     continue;
                 }
-                ItemKind::Impl(_) => {}
+                ItemKind::Impl(data) => {
+                    let inner = std::mem::take(&mut data.items);
+                    self.push(item, metas, buffer, module, scope, None);
+                    self.members(inner, buffer, module, scope, place, depth, id);
+                    continue;
+                }
+                ItemKind::Trait(data) => {
+                    let inner = std::mem::take(&mut data.items);
+                    let child = self.module(Some(module), krate, name, Some(id));
+                    self.declare(module, Space::Types, name, Res::Module(child), reach);
+                    self.push(item, metas, buffer, module, scope, None);
+                    self.items[id as usize].inner = Some(child);
+                    self.members(inner, buffer, module, scope, place, depth, id);
+                    continue;
+                }
                 ItemKind::Fn(_) | ItemKind::Static { .. } => {
                     self.declare(module, Space::Values, name, Res::Item(id), reach);
                     let exported = if let Some(derive) = meta(word::PROC_MACRO_DERIVE) {
@@ -935,6 +990,9 @@ impl Session {
                         self.macros.push(MacroData {
                             name,
                             krate,
+                            module,
+                            opaque: false,
+                            edition_panic: false,
                             buffer,
                             params: None,
                             body: Range { start: 0, end: 0 },
@@ -952,7 +1010,7 @@ impl Session {
                         self.declare(module, Space::Values, name, Res::Item(id), reach);
                     }
                 }
-                ItemKind::GlobalType { .. } | ItemKind::Union(..) | ItemKind::TraitAlias(..) => {
+                ItemKind::TypeAlias { .. } | ItemKind::Union(..) | ItemKind::TraitAlias(..) => {
                     self.declare(module, Space::Types, name, Res::Item(id), reach);
                 }
                 ItemKind::Struct(_, fields) => {
@@ -979,28 +1037,218 @@ impl Session {
                     let child = self.module(Some(module), krate, name, Some(id));
                     self.declare(module, Space::Types, name, Res::Module(child), reach);
                     for (index, variant) in variants.iter().enumerate() {
-                        if self.metas(krate, &tokens, &variant.attrs).is_none() {
+                        let Some(metas) = self.metas(krate, &tokens, &variant.attrs) else {
                             continue;
-                        }
+                        };
                         let res = Res::Variant(id, index as u32);
+                        self.learn_lang(&tokens, &metas, res);
                         for space in [Space::Types, Space::Values] {
                             self.declare(child, space, variant.name.text, res, reach);
                         }
                     }
                 }
-                ItemKind::Trait(_) => {
-                    let child = self.module(Some(module), krate, name, Some(id));
-                    self.declare(module, Space::Types, name, Res::Module(child), reach);
-                }
             }
-            self.items.push(ItemData {
-                item,
-                buffer,
-                module,
-                scope,
-            });
+            if let ItemKind::Struct(..) | ItemKind::Enum(..) | ItemKind::Union(..) = item.kind {
+                self.find_derives(&tokens, &metas, id, place);
+            }
+            let inner = match item.kind {
+                ItemKind::Enum(..) => Some(self.modules.len() as ModuleId - 1),
+                _ => None,
+            };
+            self.push(item, metas, buffer, module, scope, None);
+            self.items[id as usize].inner = inner;
         }
         scope
+    }
+
+    fn push(
+        &mut self,
+        item: Item,
+        metas: Vec<Range>,
+        buffer: BufferId,
+        module: ModuleId,
+        scope: ScopeId,
+        parent: Option<ItemId>,
+    ) {
+        let id = self.items.len() as ItemId;
+        let tokens = self.buffers[buffer as usize].clone();
+        self.learn_lang(&tokens, &metas, Res::Item(id));
+        if let Some(parent) = parent {
+            self.items[parent as usize].members.push(id);
+        }
+        self.items.push(ItemData {
+            item: Rc::new(item),
+            metas,
+            buffer,
+            module,
+            scope,
+            parent,
+            members: Vec::new(),
+            inner: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn members(
+        &mut self,
+        items: Vec<Item>,
+        buffer: BufferId,
+        module: ModuleId,
+        scope: ScopeId,
+        place: &Place,
+        depth: u32,
+        owner: ItemId,
+    ) {
+        let krate = self.modules[module as usize].krate;
+        let tokens = self.buffers[buffer as usize].clone();
+        let container = self.items[owner as usize].item.clone();
+        for item in items {
+            let Some(metas) = self.metas(krate, &tokens, &item.attrs) else {
+                continue;
+            };
+            let at = tokens[item.at as usize].start;
+            let space = match &item.kind {
+                ItemKind::Fn(_) | ItemKind::Static { .. } | ItemKind::Const { .. } => Space::Values,
+                ItemKind::TypeAlias { .. } => Space::Types,
+                ItemKind::Macro(call) => {
+                    let mut path = call.path.segments.iter().map(|part| part.name).collect();
+                    self.anchor(&mut path);
+                    let call = Call {
+                        path,
+                        global: call.path.global,
+                        body: call.body,
+                        buffer,
+                        at,
+                        module,
+                        scope,
+                        slot: self.slots.len(),
+                        place: place.clone(),
+                        depth,
+                        owner: Some(owner),
+                    };
+                    self.slots.push(None);
+                    match self.textual(call.global, &call.path, call.scope) {
+                        Ok(Some(id)) => self.expand(call, id),
+                        _ => self.calls.push(call),
+                    }
+                    continue;
+                }
+                _ => {
+                    self.problem(at, "this item can't be here");
+                    continue;
+                }
+            };
+            let res = Res::Item(self.items.len() as ItemId);
+            match container.kind {
+                ItemKind::Extern(..) => {
+                    let reach = self.reach(module, &item.vis);
+                    self.declare(module, space, item.name.text, res, reach);
+                }
+                ItemKind::Trait(_) => {
+                    let inside = self.items[owner as usize].inner.unwrap();
+                    self.declare(inside, space, item.name.text, res, Reach::Public)
+                }
+                _ => {}
+            }
+            self.push(item, metas, buffer, module, scope, Some(owner));
+        }
+    }
+
+    fn find_derives(&mut self, tokens: &[Token], metas: &[Range], item: ItemId, place: &Place) {
+        for meta in metas {
+            let meta = &tokens[meta.start as usize..meta.end as usize];
+            if meta.len() < 3 || meta[0].symbol != word::DERIVE {
+                continue;
+            }
+            let list = &meta[2..meta.len() - 1];
+            let mut at = 0;
+            while at < list.len() {
+                let end = comma(list, at);
+                let path = &list[at..end];
+                let names = path.iter().filter(|token| token.symbol != word::EMPTY);
+                if let Some(first) = path.first() {
+                    self.derives.push(Derive {
+                        item,
+                        path: names.map(Token::name).collect(),
+                        global: first.kind == Kind::Punct(b':'),
+                        at: first.start,
+                        place: place.clone(),
+                    });
+                }
+                at = end + 1;
+            }
+        }
+    }
+
+    fn derive(&mut self) {
+        let derives = std::mem::take(&mut self.derives);
+        let mut found = Vec::new();
+        for derive in derives {
+            let module = self.items[derive.item as usize].module;
+            let target = match self.textual(
+                derive.global,
+                &derive.path,
+                self.items[derive.item as usize].scope,
+            ) {
+                Ok(Some(id)) => Some(id),
+                _ => match self.path(module, derive.global, &derive.path, Space::Macros) {
+                    Ok(Entry {
+                        res: Res::Macro(id),
+                        ..
+                    }) => Some(id),
+                    _ => None,
+                },
+            };
+            let kind = target.and_then(|id| self.macros[id as usize].builtin);
+            match (target, kind) {
+                (Some(id), Some(kind)) => found.push((derive, id, kind)),
+                _ => self.problem(derive.at, "nothing derivable with this name is in scope"),
+            }
+        }
+        for at in 0..found.len() {
+            let (ref derive, id, kind) = found[at];
+            let item = derive.item;
+            let with_copy = found
+                .iter()
+                .any(|other| other.0.item == item && other.2 == word::COPY_TRAIT);
+            if kind == word::PROC_MACRO {
+                continue;
+            }
+            let data = &self.items[item as usize];
+            let (module, buffer) = (data.module, data.buffer);
+            let krate = self.modules[module as usize].krate;
+            let input = self.buffers[buffer as usize].clone();
+            let ast = data.item.clone();
+            let expansion = self.expansion(id, 0);
+            let mark = self.marks.apply(0, expansion);
+            let output =
+                super::derive::derive(self, krate, kind, &ast, &input, mark, with_copy, derive.at);
+            let parsed = output.and_then(|output| {
+                let buffer = self.buffer(output);
+                let tokens = self.buffers[buffer as usize].clone();
+                Parser::new(&tokens)
+                    .file()
+                    .map(|(_, items)| (buffer, items))
+            });
+            match parsed {
+                Ok((buffer, items)) => {
+                    let scope = self.items[item as usize].scope;
+                    self.collect(items, buffer, module, scope, &found[at].0.place, 0);
+                }
+                Err(error) => self.problem(error.at.max(1), error.message),
+            }
+        }
+    }
+
+    pub fn expansion(&mut self, id: MacroId, call_mark: u32) -> u32 {
+        let data = &self.macros[id as usize];
+        self.expansions.push(Expansion {
+            id,
+            krate: data.krate,
+            call_mark,
+            local_inner: data.local_inner,
+        });
+        self.expansions.len() as u32 - 1
     }
 
     fn file_module(
@@ -1057,7 +1305,7 @@ impl Session {
         self.collect(items, buffer, module, scope, &place, depth)
     }
 
-    fn anchor(&self, path: &mut Vec<Name>) {
+    pub fn anchor(&self, path: &mut Vec<Name>) {
         let mark = path[0].mark;
         if path.len() == 1 && mark != 0 {
             let (_, expansion) = self.marks.parents[mark as usize - 1];
@@ -1068,7 +1316,7 @@ impl Session {
         }
     }
 
-    fn textual(
+    pub fn textual(
         &self,
         global: bool,
         path: &[Name],
@@ -1127,10 +1375,10 @@ impl Session {
             },
             word::CRATE => here(krate.root),
             word::DOLLAR_CRATE => here(self.crates[self.origin(first, module) as usize].root),
-            word::SELF => here(module),
+            word::SELF => here(self.normal(module)),
             word::SUPER => {
                 at = 0;
-                here(module)
+                here(self.normal(module))
             }
             _ => {
                 let space = if names.len() == 1 {
@@ -1183,7 +1431,14 @@ impl Session {
         }
     }
 
-    fn lexical(&self, module: ModuleId, name: Symbol, space: Space) -> Result<Entry, Miss> {
+    pub fn lexical(&self, mut module: ModuleId, name: Symbol, space: Space) -> Result<Entry, Miss> {
+        while self.modules[module as usize].is_block {
+            match self.member(module, module, name, space) {
+                Err(Miss::Later) if self.fallback => {}
+                other => return other,
+            }
+            module = self.modules[module as usize].parent.unwrap();
+        }
         let krate = &self.crates[self.modules[module as usize].krate as usize];
         let start = if krate.edition == 2015 && space != Space::Macros {
             krate.root
@@ -1223,7 +1478,7 @@ impl Session {
         Err(Miss::Never("nothing with this name is in scope"))
     }
 
-    fn settle(&mut self) {
+    pub fn advance(&mut self) {
         loop {
             self.fallback = false;
             while self.step() {}
@@ -1231,6 +1486,14 @@ impl Session {
             if !self.step() {
                 break;
             }
+        }
+    }
+
+    pub fn settle(&mut self) {
+        self.advance();
+        while !self.derives.is_empty() {
+            self.derive();
+            self.advance();
         }
         for import in std::mem::take(&mut self.imports) {
             if import.found {
@@ -1390,7 +1653,10 @@ impl Session {
         let input = &source[call.body.start as usize..call.body.end as usize];
         let output = match self.macros[id as usize].builtin {
             Some(builtin) => self.builtin(builtin, krate, input, &mut call),
-            None => self.apply(id, input, call.at),
+            None => {
+                let mark = call.path.last().unwrap().mark;
+                self.apply(id, input, call.at, mark)
+            }
         };
         let parsed = output.and_then(|output| {
             let buffer = self.buffer(output);
@@ -1400,6 +1666,15 @@ impl Session {
                 .map(|(_, items)| (buffer, items))
         });
         match parsed {
+            Ok((buffer, items)) if call.owner.is_some() => self.members(
+                items,
+                buffer,
+                call.module,
+                call.scope,
+                &call.place,
+                call.depth + 1,
+                call.owner.unwrap(),
+            ),
             Ok((buffer, items)) => {
                 let end = self.collect(
                     items,
@@ -1419,14 +1694,16 @@ impl Session {
         }
     }
 
-    fn apply(&mut self, id: MacroId, input: &[Token], at: u32) -> Result<Vec<Token>, Error> {
+    pub fn apply(
+        &mut self,
+        id: MacroId,
+        input: &[Token],
+        at: u32,
+        call_mark: u32,
+    ) -> Result<Vec<Token>, Error> {
         let rules = self.rules(id)?;
-        let expansion = self.expansions.len() as u32;
+        let expansion = self.expansion(id, call_mark);
         let data = &self.macros[id as usize];
-        self.expansions.push(Expansion {
-            krate: data.krate,
-            local_inner: data.local_inner,
-        });
         let at = Token {
             kind: Kind::Ident,
             joint: false,
@@ -1501,7 +1778,7 @@ impl Session {
         let inner = &input[at + 2..group_end(input, at + 1) - 1];
         match self.macros[id as usize].builtin {
             None => {
-                let output = self.apply(id, inner, first.start)?;
+                let output = self.apply(id, inner, first.start, input[at - 1].mark)?;
                 self.constant_text(&output, call)
             }
             Some(word::CONCAT) => {
@@ -1612,7 +1889,7 @@ impl Session {
     }
 }
 
-fn comma(tokens: &[Token], mut at: usize) -> usize {
+pub fn comma(tokens: &[Token], mut at: usize) -> usize {
     while at < tokens.len() && tokens[at].kind != Kind::Punct(b',') {
         at = unit_end(tokens, at);
     }
@@ -1646,6 +1923,14 @@ mod tests {
             if session.modules[data.module as usize].krate != krate {
                 continue;
             }
+            let parent = data
+                .parent
+                .map(|parent| &session.items[parent as usize].item.kind);
+            if parent.is_some_and(|kind| !matches!(kind, ItemKind::Extern(..)))
+                || matches!(data.item.kind, ItemKind::Extern(..))
+            {
+                continue;
+            }
             let tokens = &session.buffers[data.buffer as usize];
             if data.item.attrs.iter().any(|attr| {
                 tokens[attr.tokens.start as usize..attr.tokens.end as usize]
@@ -1658,7 +1943,7 @@ mod tests {
                 ItemKind::Fn(_) => "fn",
                 ItemKind::Static { .. } => "static",
                 ItemKind::Const { .. } => "const",
-                ItemKind::GlobalType { .. } => "type",
+                ItemKind::TypeAlias { .. } => "type",
                 ItemKind::Struct(..) => "struct",
                 ItemKind::Union(..) => "union",
                 ItemKind::Enum(..) => "enum",

@@ -547,17 +547,21 @@ impl<'a> Parser<'a> {
         }
         while !self.eat(">") {
             let attrs = self.attrs(false)?;
-            let (name, kind) = if let Some(name) = self.lifetime() {
+            let mut end = None;
+            let (name, kind, start) = if let Some(name) = self.lifetime() {
+                let start = self.at + 1;
                 let bounds = if self.eat(":") {
                     self.bounds()?
                 } else {
                     Vec::new()
                 };
-                (name, GenericKind::Lifetime(bounds))
+                (name, GenericKind::Lifetime(bounds), start)
             } else if self.eat_word(word::CONST) {
                 let name = self.name_or_underscore()?;
                 self.expect(":", "a const parameter needs a type")?;
+                let start = self.at;
                 let ty = self.ty()?;
+                end = Some(self.at);
                 let default = if self.eat("=") {
                     Some(if self.is_const_arg() {
                         self.const_arg()?
@@ -571,22 +575,33 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                (name, GenericKind::Const(ty, default))
+                (name, GenericKind::Const(ty, default), start)
             } else {
                 let name = self.name()?;
+                let start = self.at + 1;
                 let bounds = if self.eat(":") {
                     self.bounds()?
                 } else {
                     Vec::new()
                 };
+                end = Some(self.at);
                 let default = if self.eat("=") {
                     Some(self.ty()?)
                 } else {
                     None
                 };
-                (name, GenericKind::Type(bounds, default))
+                (name, GenericKind::Type(bounds, default), start)
             };
-            params.push(GenericParam { attrs, name, kind });
+            let span = Range {
+                start: start as u32,
+                end: end.unwrap_or(self.at).max(start) as u32,
+            };
+            params.push(GenericParam {
+                attrs,
+                name,
+                kind,
+                span,
+            });
             if !self.eat(",") && !self.is(">") {
                 return self.fail("expected , or > in these generic parameters");
             }
@@ -594,18 +609,23 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn where_clauses(&mut self) -> Parse<Vec<Clause>> {
-        let mut clauses = Vec::new();
+    fn where_clauses(&mut self, generics: &mut Generics) -> Parse<()> {
         if !self.eat_word(word::WHERE) {
-            return Ok(clauses);
+            return Ok(());
         }
+        generics.clause_span = Range {
+            start: self.at as u32,
+            end: self.at as u32,
+        };
+        let clauses = &mut generics.clauses;
         loop {
+            generics.clause_span.end = self.at as u32;
             self.attrs(false)?;
             if let Some(name) = self.lifetime() {
                 self.expect(":", "expected : after this lifetime")?;
                 clauses.push(Clause::Lifetime(name, self.bounds()?));
             } else if self.closes() || self.opens(b'{') || self.is(";") || self.is("=") {
-                return Ok(clauses);
+                return Ok(());
             } else {
                 let lifetimes = self.for_lifetimes()?;
                 let ty = self.ty_no_plus()?;
@@ -613,12 +633,13 @@ impl<'a> Parser<'a> {
                 clauses.push(Clause::Type(lifetimes, ty, self.bounds()?));
             }
             if !self.eat(",") {
-                return Ok(clauses);
+                generics.clause_span.end = self.at as u32;
+                return Ok(());
             }
         }
     }
 
-    fn ty(&mut self) -> Parse<Type> {
+    pub fn ty(&mut self) -> Parse<Type> {
         self.ty_with(true)
     }
 
@@ -876,7 +897,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn pat(&mut self) -> Parse<Pat> {
+    pub fn pat(&mut self) -> Parse<Pat> {
         let at = self.at as u32;
         if !self.is("||") {
             self.eat("|");
@@ -1968,7 +1989,7 @@ impl<'a> Parser<'a> {
     pub fn fragment(&mut self, fragment: Symbol) -> Parse<usize> {
         match fragment {
             word::EXPR | word::EXPR_2021 => drop(self.expr()?),
-            word::TY => drop(self.ty_no_plus()?),
+            word::TY => drop(self.ty()?),
             word::PAT => drop(self.pat()?),
             word::PAT_PARAM => drop(self.pat_no_or()?),
             word::PATH => drop(self.path(false)?),
@@ -2081,6 +2102,13 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Vis::Public)
+    }
+
+    pub fn finish(&self) -> Parse<()> {
+        if self.at < self.tokens.len() {
+            return self.fail("this doesn't belong here");
+        }
+        Ok(())
     }
 
     pub fn items(&mut self) -> Parse<Vec<Item>> {
@@ -2197,7 +2225,7 @@ impl<'a> Parser<'a> {
             self.at += 1;
             let name = self.name()?;
             let mut generics = self.generics()?;
-            generics.clauses = self.where_clauses()?;
+            self.where_clauses(&mut generics)?;
             let fields = self.named_fields()?;
             return Ok((name, ItemKind::Union(generics, fields)));
         }
@@ -2262,13 +2290,13 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 let value = if self.eat("=") {
                     Some(self.expr()?)
                 } else {
                     None
                 };
-                generics.clauses.extend(self.where_clauses()?);
+                self.where_clauses(&mut generics)?;
                 self.semicolon()?;
                 Ok((
                     name,
@@ -2287,17 +2315,17 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 let ty = if self.eat("=") {
                     Some(self.ty()?)
                 } else {
                     None
                 };
-                generics.clauses.extend(self.where_clauses()?);
+                self.where_clauses(&mut generics)?;
                 self.semicolon()?;
                 Ok((
                     name,
-                    ItemKind::GlobalType {
+                    ItemKind::TypeAlias {
                         generics,
                         bounds,
                         ty,
@@ -2307,7 +2335,7 @@ impl<'a> Parser<'a> {
             word::ENUM => {
                 let name = self.name()?;
                 let mut generics = self.generics()?;
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 self.open(b'{', "expected { to start the variants")?;
                 let (variants, _) = self.list(|parser| {
                     let attrs = parser.attrs(false)?;
@@ -2337,7 +2365,7 @@ impl<'a> Parser<'a> {
             word::STRUCT => {
                 let name = self.name()?;
                 let mut generics = self.generics()?;
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 let fields = if self.opens(b'{') {
                     self.named_fields()?
                 } else {
@@ -2346,7 +2374,7 @@ impl<'a> Parser<'a> {
                     } else {
                         Fields::Unit
                     };
-                    generics.clauses.extend(self.where_clauses()?);
+                    self.where_clauses(&mut generics)?;
                     self.semicolon()?;
                     fields
                 };
@@ -2362,11 +2390,11 @@ impl<'a> Parser<'a> {
                 };
                 if self.eat("=") {
                     let bounds = self.bounds()?;
-                    generics.clauses = self.where_clauses()?;
+                    self.where_clauses(&mut generics)?;
                     self.semicolon()?;
                     return Ok((name, ItemKind::TraitAlias(generics, bounds)));
                 }
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 let items = self.body()?;
                 Ok((
                     name,
@@ -2407,7 +2435,7 @@ impl<'a> Parser<'a> {
                 } else {
                     (None, first)
                 };
-                generics.clauses = self.where_clauses()?;
+                self.where_clauses(&mut generics)?;
                 let items = self.body()?;
                 Ok((
                     Name::NONE,
@@ -2467,7 +2495,7 @@ impl<'a> Parser<'a> {
     fn generics(&mut self) -> Parse<Generics> {
         Ok(Generics {
             params: self.generic_params()?,
-            clauses: Vec::new(),
+            ..Generics::default()
         })
     }
 
@@ -2538,7 +2566,9 @@ impl<'a> Parser<'a> {
             parser.eat_word(word::UNSAFE);
             let name = parser.name_or_underscore()?;
             parser.expect(":", "a field needs a type")?;
+            let start = parser.at as u32;
             let ty = parser.ty()?;
+            let end = parser.at as u32;
             let default = if parser.eat("=") {
                 Some(parser.expr()?)
             } else {
@@ -2550,6 +2580,7 @@ impl<'a> Parser<'a> {
                 name,
                 ty,
                 default,
+                span: Range { start, end },
             })
         })?;
         Ok(Fields::Named(fields))
@@ -2560,7 +2591,9 @@ impl<'a> Parser<'a> {
         let (fields, _) = self.list(|parser| {
             let attrs = parser.attrs(false)?;
             let vis = parser.vis()?;
+            let start = parser.at as u32;
             let ty = parser.ty()?;
+            let end = parser.at as u32;
             let default = if parser.eat("=") {
                 Some(parser.expr()?)
             } else {
@@ -2572,6 +2605,7 @@ impl<'a> Parser<'a> {
                 name: Name::NONE,
                 ty,
                 default,
+                span: Range { start, end },
             })
         })?;
         Ok(Fields::Tuple(fields))
@@ -2683,7 +2717,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        generics.clauses = self.where_clauses()?;
+        self.where_clauses(&mut generics)?;
         let body = if self.eat(";") {
             None
         } else {
