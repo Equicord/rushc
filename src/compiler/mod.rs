@@ -14,6 +14,7 @@ mod expand;
 mod hir;
 mod infer;
 mod lexer;
+mod low;
 mod lower;
 mod macho;
 mod macros;
