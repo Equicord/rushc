@@ -1,5 +1,5 @@
 use super::ast::ItemKind;
-use super::layout::{Encoding, Variants, mask};
+use super::layout::{Encoding, Prim, Repr, Variants, mask};
 use super::low::{
     self, Addr, Base, Binary, Block, Callee, Cond, Convention, Convert, Extend, FrameUse, Function,
     Inst, List, Overflow, Param, Pass, Reg, Signature, Terminator, Type, Unary, Value,
@@ -28,6 +28,29 @@ pub struct NativeObject {
     pub imports: BTreeMap<String, BTreeSet<String>>,
 }
 
+pub(super) fn link_attribute<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+) -> Option<(String, bool)> {
+    let mut name = None;
+    let mut kind = None;
+    let mut verbatim = false;
+    while let Some(key) = words.next() {
+        match key {
+            "name" => name = unquote(words.nth(1)?),
+            "kind" => kind = unquote(words.nth(1)?),
+            "modifiers" => verbatim = unquote(words.nth(1)?)?.split(',').any(|m| m == "+verbatim"),
+            _ => {}
+        }
+    }
+    let name = name?;
+    Some(match kind.as_deref() {
+        Some("raw-dylib") => (name, true),
+        Some("framework") => (format!("framework={name}"), false),
+        _ if verbatim => (format!("dylib:+verbatim={name}"), false),
+        _ => (name, false),
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Home {
     Reg(Reg),
@@ -36,6 +59,7 @@ enum Home {
 }
 
 struct Module<'a, 's> {
+    target: low::Target,
     program: &'a mut Program<'s>,
     windows: bool,
     unit: Unit,
@@ -83,6 +107,24 @@ fn tag_type(size: u64) -> Result<Ty> {
 }
 
 impl Module<'_, '_> {
+    fn symbol_address(&self, out: Reg, symbol: SymbolId) -> Inst {
+        if self.target.arch == object::Arch::X64
+            && !self.windows
+            && self.helpers.contains_key(self.unit.name(symbol))
+        {
+            Inst::Import { out, symbol }
+        } else {
+            Inst::Address {
+                out,
+                addr: Addr {
+                    base: Base::Symbol(symbol),
+                    index: None,
+                    offset: 0,
+                },
+            }
+        }
+    }
+
     fn wide(&mut self, ty: Ty) -> bool {
         matches!(ty.kind(), TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) if !self.program.is_sized(*inner) && !matches!(inner.kind(), TyKind::Foreign(_)))
     }
@@ -133,13 +175,30 @@ impl Module<'_, '_> {
             return Ok(Some(ty));
         }
         if convention == Convention::Rust {
+            if let TyKind::Adt(item, _) = *ty.kind()
+                && self.program.options(item).transparent
+                && let Repr::Scalar(scalar) = self
+                    .program
+                    .layout(ty)
+                    .map_err(|e| format!("ABI layout: {e:?}"))?
+                    .repr
+                && scalar.prim == Prim::Pointer
+            {
+                return Ok(Some(Ty::USIZE()));
+            }
             return Ok(None);
         }
-        if convention == Convention::Win64 || (convention == Convention::C && self.windows) {
-            let layout = self
-                .program
-                .layout(ty)
-                .map_err(|e| format!("ABI layout: {e:?}"))?;
+        let layout = self
+            .program
+            .layout(ty)
+            .map_err(|e| format!("ABI layout: {e:?}"))?;
+        if layout.size > 16 {
+            return Ok(None);
+        }
+        if matches!(layout.repr, Repr::Scalar(s) if matches!(s.prim,Prim::Int(..)|Prim::Pointer))
+            || convention == Convention::Win64
+            || (convention == Convention::C && self.windows)
+        {
             return Ok(tag_type(layout.size).ok());
         }
         Err(format!(
@@ -183,8 +242,23 @@ impl Module<'_, '_> {
             if self.wide(ty) && convention == Convention::Rust {
                 params.extend([self.param(Ty::USIZE())?; 2]);
             } else if !erased(ty) {
-                let register = self.register_type(ty, convention)?.unwrap_or(Ty::USIZE());
-                params.push(self.param(register)?);
+                let register = self.register_type(ty, convention)?;
+                let mut param = self.param(register.unwrap_or(Ty::USIZE()))?;
+                if register.is_none()
+                    && self.target.arch == object::Arch::X64
+                    && (convention == Convention::Sysv64
+                        || convention == Convention::C && !self.windows)
+                {
+                    let layout = self
+                        .program
+                        .layout(ty)
+                        .map_err(|e| format!("ABI layout: {e:?}"))?;
+                    param.pass = Pass::OnStack {
+                        size: layout.size as u32,
+                        align: layout.align as u32,
+                    };
+                }
+                params.push(param);
             }
         }
         let output = sig.output();
@@ -240,7 +314,7 @@ impl Module<'_, '_> {
             SectionKind::ReadOnlyWithRelocs
         };
         self.unit
-            .data(symbol, kind, layout.align as u32, data, &refs, None);
+            .data(symbol, kind, layout.align.max(16) as u32, data, &refs, None);
         Ok(symbol)
     }
 
@@ -521,18 +595,9 @@ impl Module<'_, '_> {
         }
         if external && let Some(parent) = types.parent(item) {
             let words = types.attribute_words(parent, "link");
-            let mut library = None;
-            let mut raw = false;
-            for attr in words.windows(3) {
-                let key = types.session.interner.text(attr[0]);
-                let val = unquote(types.session.interner.text(attr[2]));
-                match key {
-                    "name" => library = val,
-                    "kind" => raw = val.as_deref() == Some("raw-dylib"),
-                    _ => {}
-                }
-            }
-            if let Some(mut library) = library {
+            if let Some((mut library, raw)) =
+                link_attribute(words.iter().map(|&w| types.session.interner.text(w)))
+            {
                 if raw && self.windows {
                     if !library.to_ascii_lowercase().ends_with(".dll") {
                         library.push_str(".dll");
@@ -547,15 +612,45 @@ impl Module<'_, '_> {
                 }
             }
         }
+        let weak = external
+            && types
+                .attribute_words(item, "linkage")
+                .iter()
+                .any(|&word| types.session.interner.text(word) == "\"extern_weak\"");
         let symbol = self.unit.symbol(
             &name,
-            if export {
+            if weak {
+                Linkage::Weak
+            } else if export {
                 Linkage::Global
             } else {
                 Linkage::Local
             },
             kind,
         );
+        let symbol = if weak && kind == SymbolKind::Data {
+            let cell = self.unit.symbol(
+                &format!("rushc_weak_{item}"),
+                Linkage::Local,
+                SymbolKind::Data,
+            );
+            self.unit.data(
+                cell,
+                SectionKind::ReadOnlyWithRelocs,
+                8,
+                vec![0; 8],
+                &[low::Reference {
+                    at: 0,
+                    kind: object::RelocKind::Absolute64,
+                    to: low::Referent::Symbol(symbol),
+                    addend: 0,
+                }],
+                None,
+            );
+            cell
+        } else {
+            symbol
+        };
         self.symbols.insert(key, symbol);
         if external {
             self.helpers.insert(name, symbol);
@@ -589,6 +684,7 @@ pub fn generate(
 ) -> Result<NativeObject> {
     let root = program.solver.types.session.crates[program.krate as usize].root;
     let mut module = Module {
+        target,
         program,
         windows: target.os == object::Os::Windows,
         unit: Unit::new(target),
@@ -634,7 +730,11 @@ pub fn generate(
         let hir::ExprKind::Asm(asm) = &body.tree.exprs[body.value as usize].kind else {
             return Err(format!("{location}: expected assembly"));
         };
-        let mut syntax = assembler::Syntax::Intel;
+        let mut syntax = if target.arch == object::Arch::Arm64 {
+            assembler::Syntax::Arm64
+        } else {
+            assembler::Syntax::Intel
+        };
         let mut raw = false;
         for &option in &asm.options {
             match session.interner.text(option) {
@@ -1061,7 +1161,12 @@ pub fn generate(
                 }
                 let label = module.unit.name(symbol);
                 let text = format!("{label}:\n{text}\n");
-                let asm = assembler::assemble(&text, assembler::Syntax::Intel, target.os)
+                let syntax = if target.arch == object::Arch::Arm64 {
+                    assembler::Syntax::Arm64
+                } else {
+                    assembler::Syntax::Intel
+                };
+                let asm = assembler::assemble(&text, syntax, target.os)
                     .map_err(|e| format!("{name}: {}", e.message))?;
                 module.unit.assembly(asm)?;
                 compiled_count += 1;
@@ -1104,8 +1209,11 @@ pub fn generate(
             let function = lower.function;
             diagnostics(module.program.solver.types.session)?;
             function.check().map_err(|e| format!("{name}: {e}"))?;
-            let compiled = emit::compile(&function, &target, &mut scratch)
-                .map_err(|e| format!("{name}: {e}"))?;
+            let compiled = match target.arch {
+                object::Arch::X64 => emit::compile(&function, &target, &mut scratch),
+                object::Arch::Arm64 => super::arm64::emit::compile(&function, &target),
+            }
+            .map_err(|e| format!("{name}: {e}"))?;
             module.unit.function(symbol, compiled, None);
             compiled_count += 1;
             Ok(())
@@ -1378,8 +1486,77 @@ impl Lower<'_, '_, '_> {
                 if block.cleanup {
                     break 'lower Terminator::Trap;
                 }
+                let mut literals = Map::default();
                 for (stmt, span) in &block.stmts {
                     if let Stmt::Assign(place, value) = stmt {
+                        literals.remove(&place.var);
+                        if place.parts.is_empty() && body.vars[place.var as usize].name.is_none() {
+                            let constant = |operand: &Operand| match operand {
+                                Operand::Const(c) => match c.kind {
+                                    Literal::Str(s) => Some(Const::new(ConstKind::Value(
+                                        c.ty,
+                                        ConstValue::Str(
+                                            self.module
+                                                .program
+                                                .solver
+                                                .types
+                                                .session
+                                                .interner
+                                                .text(s)
+                                                .as_bytes()
+                                                .into(),
+                                        ),
+                                    ))),
+                                    Literal::Scalar(bits) => Some(Const::scalar(c.ty, bits)),
+                                    _ => None,
+                                },
+                                Operand::Copy(p) | Operand::Move(p) if p.parts.is_empty() => {
+                                    literals.get(&p.var).copied()
+                                }
+                                _ => None,
+                            };
+                            let val = match value {
+                                Rvalue::Use(op) => constant(op),
+                                Rvalue::Ref(mir::Borrow::Shared, p) if p.parts == [Part::Deref] => {
+                                    literals.get(&p.var).copied()
+                                }
+                                Rvalue::Make(Shape::Array(_), fields)
+                                    if borrowed[place.var as usize] =>
+                                {
+                                    fields.iter().map(constant).collect::<Option<Vec<_>>>().map(
+                                        |values| {
+                                            Const::new(ConstKind::Value(
+                                                self.locals[place.var as usize].1,
+                                                ConstValue::Tree(0, values.into()),
+                                            ))
+                                        },
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(val) = val {
+                                literals.insert(place.var, val);
+                            }
+                        }
+                        if let Rvalue::Ref(mir::Borrow::Shared, p) = value
+                            && p.parts.is_empty()
+                            && let Some(&val) = literals.get(&p.var)
+                            && matches!(val.kind(), ConstKind::Value(_, ConstValue::Tree(..)))
+                        {
+                            let symbol = self.module.constant(val)?;
+                            let out = self.reg(Type::I64);
+                            self.function.insts.push(Inst::Address {
+                                out,
+                                addr: Addr {
+                                    base: Base::Symbol(symbol),
+                                    index: None,
+                                    offset: 0,
+                                },
+                            });
+                            let (home, ty) = self.place(place)?;
+                            self.write(home, ty, Value::Reg(out))?;
+                            continue;
+                        }
                         if let Rvalue::Variant(p) | Rvalue::Discriminant(p) = value
                             && let Some(ty) = p.ty(&self.module.program.solver, &body.vars)
                             && let ty = self.concrete(ty)
@@ -1758,14 +1935,9 @@ impl Lower<'_, '_, '_> {
                     Literal::Static(item) => {
                         let symbol = self.module.symbol(*item, Args::empty())?;
                         let out = self.reg(Type::I64);
-                        self.function.insts.push(Inst::Address {
-                            out,
-                            addr: Addr {
-                                base: Base::Symbol(symbol),
-                                index: None,
-                                offset: 0,
-                            },
-                        });
+                        self.function
+                            .insts
+                            .push(self.module.symbol_address(out, symbol));
                         return Ok((Value::Reg(out), ty));
                     }
                     Literal::Const(k) => self
@@ -1824,13 +1996,14 @@ impl Lower<'_, '_, '_> {
             };
             let id = self.module.unit.symbol(name, linkage, SymbolKind::Function);
             if let Some(body) = assembly {
-                let os = if self.module.windows {
-                    object::Os::Windows
+                let os = self.module.target.os;
+                let syntax = if self.module.target.arch == object::Arch::Arm64 {
+                    assembler::Syntax::Arm64
                 } else {
-                    object::Os::Linux
+                    assembler::Syntax::Intel
                 };
                 let text = format!("{}:\n{body}\n", self.module.unit.name(id));
-                let asm = assembler::assemble(&text, assembler::Syntax::Intel, os)
+                let asm = assembler::assemble(&text, syntax, os)
                     .map_err(|e| format!("{name} assembly at {}: {}", e.at, e.message))?;
                 self.module.unit.assembly(asm)?;
             }
@@ -1951,8 +2124,32 @@ impl Lower<'_, '_, '_> {
                     } else {
                         ("rushc_urem128", "rax", "rdx")
                     };
-                    let body = format!(
-                        "{setup}
+                    let body = if self.module.target.arch == object::Arch::Arm64 {
+                        let pair = if *op == Op::Div { "x3, x4" } else { "x7, x8" };
+                        format!(
+                            "ldp x3, x4, [x1]
+ldp x5, x6, [x2]
+mov x7, xzr
+mov x8, xzr
+mov x9, #128
+{name}_step:
+adds x3, x3, x3
+adcs x4, x4, x4
+adcs x7, x7, x7
+adc x8, x8, x8
+subs x10, x7, x5
+sbcs x11, x8, x6
+csel x7, x10, x7, cs
+csel x8, x11, x8, cs
+adc x3, x3, xzr
+subs x9, x9, #1
+b.ne {name}_step
+stp {pair}, [x0]
+ret"
+                        )
+                    } else {
+                        format!(
+                            "{setup}
 mov r10, [rdx]
 mov r11, [rdx+8]
 xor eax, eax
@@ -1978,7 +2175,8 @@ jnz {name}_step
 mov [rcx], {lo}
 mov [rcx+8], {hi}
 ret"
-                    );
+                        )
+                    };
                     self.helper(name, Some(&body), &inputs, Ty::UNIT())?;
                     return Ok(());
                 }
@@ -3003,14 +3201,9 @@ ret"
                     } else {
                         self.module.local(Source::Constructor(function), args)
                     };
-                    self.function.insts.push(Inst::Address {
-                        out,
-                        addr: Addr {
-                            base: Base::Symbol(symbol),
-                            index: None,
-                            offset: 0,
-                        },
-                    });
+                    self.function
+                        .insts
+                        .push(self.module.symbol_address(out, symbol));
                     return self.write(dest, ty, Value::Reg(out));
                 }
                 let (value, from) = self.operand(operand)?;
@@ -4869,6 +5062,31 @@ ret"
                                         };
                                         Some(Rvalue::Binary(op, a.clone(), b.clone()))
                                     }
+                                    ("bswap" | "bitreverse", [arg]) if int128(result) => {
+                                        let op = if intrinsic == "bswap" {
+                                            Unary::SwapBytes
+                                        } else {
+                                            Unary::ReverseBits
+                                        };
+                                        let [lo, hi] = self.halves(arg)?;
+                                        for (offset, part) in [(0, hi), (8, lo)] {
+                                            let value = self.materialize(part, Type::I64);
+                                            let out = self.reg(Type::I64);
+                                            self.function.insts.push(Inst::Unary {
+                                                op,
+                                                out,
+                                                value,
+                                            });
+                                            self.write(
+                                                self.offset(dest, offset)?,
+                                                Ty::USIZE(),
+                                                Value::Reg(out),
+                                            )?;
+                                        }
+                                        return Ok(Terminator::Jump(
+                                            call.next.ok_or("missing call successor")?,
+                                        ));
+                                    }
                                     (
                                         "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero"
                                         | "bswap" | "bitreverse",
@@ -4991,7 +5209,9 @@ ret"
                         values.extend(self.pair(arg)?);
                     } else if erased(ty) {
                         continue;
-                    } else if self.module.scalar(ty).is_err() && sig.convention != Convention::Rust
+                    } else if self.module.scalar(ty).is_err()
+                        && (sig.convention != Convention::Rust
+                            || self.module.register_type(ty, sig.convention)?.is_some())
                     {
                         let storage = self.storage(ty)?;
                         self.assign_to(storage, ty, &Rvalue::Use(arg.clone()))?;

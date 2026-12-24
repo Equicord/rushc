@@ -11,8 +11,8 @@ cargo install --locked --path .
 | `rushc build` | Fast build into `target/rushc` |
 | `rushc run` | Fast build, then run |
 | `rushc check` | Type-check only |
-| `rushc native src/main.rs` | Compile a standalone Rust file with the experimental x64 compiler |
-| `rushc native --manifest-path Cargo.toml` | Compile workspace binaries and cdylibs with the x64 compiler |
+| `rushc native src/main.rs` | Compile a standalone Rust file for x64 or ARM64 |
+| `rushc native --manifest-path Cargo.toml` | Compile workspace binaries and cdylibs for the host |
 | `rushc watch` | Fast build on every save |
 | `rushc release` | The project's own release build, for shipping |
 
@@ -26,13 +26,17 @@ rushc native main.rs -o demo
 rushc native lib.rs --edition=2024 --emit=obj -o lib.o
 ```
 
-Native mode uses Rushc's Rust frontend and x64 code generator. It queries rustc for the sysroot and target configuration, then loads the source for `core`. Executables need a host C linker driver (`clang` with LLD on MSVC, `cc` elsewhere). Use `--emit=obj --target x86_64-unknown-linux-gnu` to cross-compile an object. Windows and macOS x64 targets are also supported.
+Native mode uses Rushc's Rust frontend and machine code generators. It can emit x64 and ARM64 objects for Windows MSVC, Linux GNU and macOS. Use `--emit=obj --target aarch64-unknown-linux-gnu` to cross-compile an object. Linking requires a host C linker driver (`clang` with LLD on MSVC, `cc` elsewhere).
 
 Use a parameterless `fn main()` for an executable, or export functions with `#[unsafe(no_mangle)] pub extern "C" fn` for a C caller. Standalone files use the `core` prelude.
 
 For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path Cargo.toml --locked`. Add `--package=NAME` to select one package. Outputs go in `target/rushc-native` beside the manifest. Windows raw DLL imports require `llvm-dlltool`.
 
-Workspace mode uses Cargo and rustc for build scripts, host tools and dependency metadata. Rushc reads Rust sources, including the standard library, and generates x64 code for the selected targets and their reachable Rust dependencies. The host linker combines the generated object with native libraries.
+Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answers Cargo's compiler queries, builds and runs build scripts, and compiles reachable Rust code from source, including the standard library. Native dependencies can require additional C build tools. The first build needs access to the dependencies in both the workspace and standard library lockfiles.
+
+Building Rushc itself uses rustc. Once built, `rushc native` needs the Rust library sources and, for workspaces, Cargo. It looks for `lib/rustlib/src/rust/library` and `bin/cargo` under `RUSHC_SYSROOT`, then beside a bundled `bin/rushc`, then in the toolchain selected by rustup. To use a local build without installing it, run `cargo build --release --locked` and put `target/release` first on your PATH.
+
+On `v*` tags, CI packages `rushc-<target>.tar.gz` for x64 and ARM64 on Windows, Linux and macOS. Extract the archive and put its `bin` directory first on your PATH. Keep the adjacent `lib` directory in place. The archive includes Cargo and the library sources. Other Rushc commands still need a Rust toolchain.
 
 Native mode is experimental. It uses aborting panics, traps on failed assertions and checked overflow, and lacks full borrow checking and general procedural macro support. A successful link does not establish runtime compatibility.
 
@@ -40,4 +44,4 @@ Native mode is experimental. It uses aborting panics, traps on failed assertions
 
 - Building a project runs its build scripts and macros, same as cargo. Only build code you trust.
 - Ship `rushc release` output only. It uses the project's own profile and lockfile, and refuses `--config` and `--profile`.
-- No dependencies, no unsafe code, no background service, no shared cache.
+- No unsafe code, no background service, no shared cache.

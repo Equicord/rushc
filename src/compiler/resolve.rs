@@ -1420,10 +1420,16 @@ impl Session {
     fn find_derives(&mut self, tokens: &[Token], metas: &[Range], item: ItemId, place: &Place) {
         for meta in metas {
             let meta = &tokens[meta.start as usize..meta.end as usize];
-            if meta.len() < 3 || ![word::DERIVE, word::DERIVE_CONST].contains(&meta[0].symbol) {
+            let Some(open) = meta.iter().position(|t| t.kind == Kind::Open(b'(')) else {
+                continue;
+            };
+            if open == 0
+                || open + 1 >= meta.len()
+                || ![word::DERIVE, word::DERIVE_CONST].contains(&meta[open - 1].symbol)
+            {
                 continue;
             }
-            let list = &meta[2..meta.len() - 1];
+            let list = &meta[open + 1..meta.len() - 1];
             let mut at = 0;
             while at < list.len() {
                 let end = comma(list, at);

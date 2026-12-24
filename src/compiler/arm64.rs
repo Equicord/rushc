@@ -1,3 +1,4 @@
+pub mod emit;
 mod system;
 mod table;
 pub mod text;

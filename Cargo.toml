@@ -6,6 +6,10 @@ description = "Recompile Until Something Happens: fast rebuilds with the real ru
 license = "GPL-3.0-only"
 repository = "https://github.com/Equicord/rushc"
 
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
 [lints.rust]
 unsafe_code = "forbid"
 

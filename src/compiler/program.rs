@@ -1201,6 +1201,19 @@ impl<'s> Program<'s> {
                             };
                             Local::Bits(bits as u128)
                         }
+                        (
+                            "core::ffi::c_str::as_ptr" | "core::slice::as_ptr",
+                            [Local::Text(text)],
+                        ) => {
+                            let ConstKind::Value(_, ConstValue::Str(bytes)) = text.kind() else {
+                                return Err(UNEVALUATED);
+                            };
+                            let to = subst(body.vars[call.dest.var as usize].ty, &args);
+                            Local::Text(Const::new(ConstKind::Value(
+                                to,
+                                ConstValue::Str(bytes.clone()),
+                            )))
+                        }
                         ("core::str::len", [Local::Text(text)]) => {
                             let ConstKind::Value(_, ConstValue::Str(bytes)) = text.kind() else {
                                 return Err(UNEVALUATED);
@@ -1290,9 +1303,13 @@ impl<'s> Program<'s> {
                     ConstValue::Static(item),
                 )))),
                 Literal::Bytes(ref bytes) | Literal::CStr(ref bytes) => {
+                    let mut data = bytes.to_vec();
+                    if matches!(value.kind, Literal::CStr(_)) {
+                        data.push(0);
+                    }
                     Ok(Local::Text(Const::new(ConstKind::Value(
                         subst(value.ty, &args),
-                        ConstValue::Str(bytes.to_vec().into()),
+                        ConstValue::Str(data.into()),
                     ))))
                 }
                 Literal::Scalar(bits) => Ok(Local::Bits(bits)),

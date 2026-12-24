@@ -1,142 +1,499 @@
 use super::{Options, Program, Session, Solver, Target, codegen, diagnostics, link_object};
 use crate::compiler::ast::ItemKind;
-use crate::compiler::resolve::{CrateId, unquote};
-use std::collections::HashMap;
+use crate::compiler::object::Os;
+use crate::compiler::resolve::CrateId;
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
 use std::env::{self, consts};
 use std::ffi::OsString;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn record(rustc: OsString, args: Vec<OsString>) -> Result<bool, String> {
-    if env::var_os("CARGO_CRATE_NAME").is_some()
-        && args
-            .iter()
-            .any(|a| a.to_string_lossy().starts_with("extra-filename=-"))
+pub fn query(args: Vec<OsString>) -> Result<bool, String> {
+    let triple = super::host()?;
+    let (target, cfg) = super::configuration(triple)?;
+    let os = target.os;
+    if args
+        .iter()
+        .any(|s| s == "-vV" || s == "--version" || s == "-V")
     {
-        let words = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let options = Options::parse(words.iter().cloned())?;
-        let root = options.target.is_some()
-            && env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
-            && options
-                .crate_types
-                .iter()
-                .any(|t| matches!(t.as_str(), "bin" | "cdylib"));
-        let dir = PathBuf::from(env::var_os("RUSHC_CARGO_INPUTS").unwrap());
-        let suffix = options
-            .codegen
-            .iter()
-            .find_map(|c| c.strip_prefix("extra-filename=-"))
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| format!("missing Cargo fingerprint for {}", options.name))?;
-        let roots = PathBuf::from(env::var_os("RUSHC_CARGO_ROOTS").ok_or("missing Cargo roots")?);
-        let base = fs::read_to_string(roots.join("environment")).map_err(|e| e.to_string())?;
-        let mut fields = vec![
-            env::current_dir()
-                .map_err(|e| e.to_string())?
-                .display()
-                .to_string(),
-        ];
-        fields.extend(words);
-        fields.push(String::new());
-        for (key, value) in env::vars_os() {
-            let Some(key) = key.to_str() else { continue };
-            if key.starts_with("CARGO_PKG_")
-                || matches!(
-                    key,
-                    "CARGO_MANIFEST_DIR"
-                        | "CARGO_BIN_NAME"
-                        | "CARGO_CRATE_NAME"
-                        | "CARGO_MANIFEST_PATH"
-                        | "OUT_DIR"
-                )
-                || !base.split('\0').any(|name| name == key) && !key.starts_with("RUSHC_")
-            {
-                fields.push(format!("{key}={}", value.to_string_lossy()));
-            }
+        println!("rustc 1.100.0 (rushc {})", env!("CARGO_PKG_VERSION"));
+        if args.iter().any(|s| s == "-vV" || s == "--verbose") {
+            println!(
+                "binary: rushc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {triple}\nrelease: 1.100.0"
+            );
         }
-        let path = if root { roots } else { dir }.join(suffix);
-        fs::write(&path, fields.join("\0")).map_err(|e| format!("{}: {e}", path.display()))?;
-        if root {
-            return Ok(true);
+        return Ok(true);
+    }
+    let mut requests = Vec::new();
+    let mut types = Vec::new();
+    let mut iter = args.iter();
+    while let Some(s) = iter.next() {
+        let s = s.to_str().ok_or("invalid query")?;
+        let (key, val) = match s.split_once('=') {
+            Some(pair) => pair,
+            None if matches!(s, "--print" | "--crate-type") => (
+                s,
+                iter.next()
+                    .and_then(|a| a.to_str())
+                    .ok_or("missing argument")?,
+            ),
+            _ => continue,
+        };
+        match key {
+            "--print" => requests.push(val),
+            "--crate-type" => types.extend(val.split(',')),
+            _ => {}
         }
     }
-    Command::new(rustc)
-        .args(args)
-        .status()
-        .map(|s| s.success())
-        .map_err(|e| e.to_string())
+    if requests.is_empty() {
+        return Err(format!("unsupported compiler query {args:?}"));
+    }
+    for request in requests {
+        match request {
+            "file-names" => {
+                for kind in &types {
+                    match *kind {
+                        "bin" => println!("___{}", consts::EXE_SUFFIX),
+                        "lib" | "rlib" => println!("lib___.rlib"),
+                        "dylib" | "proc-macro" | "cdylib" => {
+                            println!("{}___{}", consts::DLL_PREFIX, consts::DLL_SUFFIX)
+                        }
+                        "staticlib" => println!(
+                            "{}___{}",
+                            consts::DLL_PREFIX,
+                            if os == Os::Windows { ".lib" } else { ".a" }
+                        ),
+                        _ => return Err(format!("unknown crate type {kind}")),
+                    }
+                }
+            }
+            "sysroot" => println!("{}", env::var("RUSHC_SYSROOT").map_err(|e| e.to_string())?),
+            "split-debuginfo" => println!("packed"),
+            "crate-name" => println!("___"),
+            "cfg" => println!("{}", cfg.join("\n")),
+            "host-tuple" => println!("{triple}"),
+            "target-features" => {
+                println!("Features supported by rushc for {triple}:");
+                for feature in &cfg {
+                    if let Some(name) = feature.strip_prefix("target_feature=") {
+                        println!("    {}", name.trim_matches('"'));
+                    }
+                }
+            }
+            _ => return Err(format!("unsupported compiler query {request}")),
+        }
+    }
+    Ok(true)
 }
 
-fn read(path: &Path) -> Result<Options, String> {
-    let input = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut fields = input.split('\0');
-    let cwd = Path::new(fields.next().unwrap());
-    let mut options = Options::parse(
-        fields
-            .by_ref()
-            .take_while(|s| !s.is_empty())
-            .map(String::from),
-    )?;
-    options.root = cwd.join(&options.root);
-    options.env = fields
-        .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-    Ok(options)
+#[derive(Deserialize)]
+struct Plan {
+    units: Vec<Unit>,
+    roots: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Unit {
+    pkg_id: String,
+    target: CrateTarget,
+    features: Vec<String>,
+    dependencies: Vec<Dependency>,
+    mode: String,
+    #[serde(default)]
+    is_std: bool,
+}
+
+#[derive(Deserialize)]
+struct CrateTarget {
+    name: String,
+    src_path: PathBuf,
+    edition: String,
+    crate_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    index: usize,
+    extern_crate_name: String,
+    noprelude: bool,
+}
+
+pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
+    if args.iter().any(|a| {
+        !matches!(a.as_str(), "--locked" | "--offline" | "--frozen") && !a.starts_with("--package=")
+    }) {
+        return Err(
+            "native workspace supports --package=NAME, --locked, --offline or --frozen".into(),
+        );
+    }
+    let triple = super::host()?;
+    let (target, cfg) = super::configuration(triple)?;
+    let sysroot = super::sysroot()?;
+    let manifest = std::path::absolute(manifest).map_err(|e| e.to_string())?;
+    let out = manifest
+        .parent()
+        .ok_or("invalid manifest path")?
+        .join("target/rushc-native");
+    let bundled = sysroot
+        .join("bin")
+        .join(format!("cargo{}", consts::EXE_SUFFIX));
+    let cargo_path = if bundled.is_file() {
+        bundled
+    } else {
+        PathBuf::from("cargo")
+    };
+    let mut cargo = Command::new(&cargo_path);
+    cargo.args([
+        "build",
+        "--unit-graph",
+        "-Zunstable-options",
+        "-Zbuild-std",
+        "--target",
+        triple,
+    ]);
+    if !args.iter().any(|a| a.starts_with("--package=")) {
+        cargo.arg("--workspace");
+    }
+    let result = cargo
+        .arg("--target-dir")
+        .arg(out.join("plan"))
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .args(args)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("CARGO_PROFILE_DEV_PANIC", "abort")
+        .env("RUSTC", env::current_exe().map_err(|e| e.to_string())?)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env("RUSHC_SYSROOT", &sysroot)
+        .env("RUSHC_CARGO_QUERY", "1")
+        .output()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).trim().into());
+    }
+    let plan: Plan =
+        serde_json::from_slice(&result.stdout).map_err(|e| format!("Cargo build graph: {e}"))?;
+    let metadata = Command::new(&cargo_path)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version=1",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .envs(cargo.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !metadata.status.success() {
+        return Err(String::from_utf8_lossy(&metadata.stderr).trim().into());
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata.stdout).map_err(|e| e.to_string())?;
+    let mut packages = HashMap::new();
+    for package in metadata["packages"]
+        .as_array()
+        .ok_or("missing Cargo packages")?
+    {
+        let mut fields = HashMap::new();
+        for key in [
+            "name",
+            "description",
+            "homepage",
+            "repository",
+            "license",
+            "license_file",
+            "rust_version",
+            "readme",
+        ] {
+            fields.insert(
+                format!("CARGO_PKG_{}", key.to_ascii_uppercase()),
+                package[key].as_str().unwrap_or_default().to_owned(),
+            );
+        }
+        if let Some(authors) = package["authors"].as_array() {
+            fields.insert(
+                "CARGO_PKG_AUTHORS".into(),
+                authors
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            );
+        }
+        packages.insert(
+            package["id"]
+                .as_str()
+                .ok_or("missing Cargo package ID")?
+                .to_owned(),
+            fields,
+        );
+    }
+    let mut hash = DefaultHasher::new();
+    result.stdout.hash(&mut hash);
+    let compiler = env::current_exe().map_err(|e| e.to_string())?;
+    fs::metadata(compiler)
+        .and_then(|m| m.modified())
+        .map_err(|e| e.to_string())?
+        .hash(&mut hash);
+    for name in [
+        "PATH",
+        "CC",
+        "CFLAGS",
+        "AR",
+        "CXX",
+        "CXXFLAGS",
+        "SDKROOT",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        env::var_os(name).hash(&mut hash);
+    }
+    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .stack_size(128 << 20)
+        .spawn(move || {
+            let mut graph = Graph {
+                session: Session::new(),
+                target,
+                cfg,
+                out,
+                triple,
+                units: plan.units,
+                packages,
+                loaded: HashMap::new(),
+                library: Vec::new(),
+                links: HashMap::new(),
+                search: Vec::new(),
+                metadata: HashMap::new(),
+                scripts: HashMap::new(),
+                stamp: hash.finish(),
+            };
+            for name in ["core", "alloc", "std", "proc_macro"] {
+                if let Some(index) = graph
+                    .units
+                    .iter()
+                    .position(|u| u.is_std && u.target.name == name)
+                {
+                    let id = graph.load(index)?;
+                    graph.library.push((name.to_owned(), id, false));
+                }
+            }
+            let mut targets = Vec::new();
+            for index in plan.roots {
+                let t = &graph.units[index].target;
+                let shared = t.crate_types.iter().any(|s| s == "cdylib");
+                let name = if shared {
+                    format!(
+                        "{}{}{}",
+                        consts::DLL_PREFIX,
+                        t.name.replace('-', "_"),
+                        consts::DLL_SUFFIX
+                    )
+                } else if t.crate_types.iter().any(|s| s == "bin") {
+                    format!("{}{}", t.name, consts::EXE_SUFFIX)
+                } else {
+                    continue;
+                };
+                let id = graph.load(index)?;
+                targets.push((id, name, shared));
+            }
+            if targets.is_empty() {
+                return Err("no binary or cdylib targets found".into());
+            }
+            for (id, name, shared) in targets {
+                eprintln!("   Compiling {name} with rushc");
+                graph.emit(id, graph.out.join(name), shared)?;
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "internal error compiling workspace")?
 }
 
 struct Graph {
-    dir: PathBuf,
-    cfg: Vec<String>,
-    loaded: HashMap<String, CrateId>,
     session: Session,
-    links: HashMap<CrateId, std::collections::BTreeSet<String>>,
+    target: Target,
+    cfg: Vec<String>,
+    out: PathBuf,
+    triple: &'static str,
+    units: Vec<Unit>,
+    packages: HashMap<String, HashMap<String, String>>,
+    loaded: HashMap<usize, CrateId>,
+    library: Vec<(String, CrateId, bool)>,
+    links: HashMap<CrateId, BTreeSet<String>>,
+    search: Vec<String>,
+    metadata: HashMap<usize, Vec<(String, String)>>,
+    scripts: HashMap<usize, String>,
+    stamp: u64,
 }
 
 impl Graph {
-    fn load(&mut self, options: &Options) -> Result<CrateId, String> {
-        let mut externs = Vec::new();
-        let mut deps = options.externs.iter().collect::<Vec<_>>();
-        deps.sort_by_key(|dep| dep.in_prelude);
-        for dep in deps {
-            let key = if let Some(path) = &dep.path {
-                path.file_stem()
-                    .and_then(|v| v.to_str())
-                    .and_then(|v| v.rsplit_once('-'))
-                    .filter(|(_, s)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .ok_or_else(|| format!("unknown Cargo artifact {}", path.display()))?
-                    .1
-            } else {
-                &dep.name
+    fn script_stamp(&self, root: &Path, text: &str) -> String {
+        let mut hash = DefaultHasher::new();
+        self.stamp.hash(&mut hash);
+        text.hash(&mut hash);
+        for line in text.lines() {
+            let Some(value) = line.strip_prefix("cargo:") else {
+                continue;
             };
-            let id = if let Some(id) = self.loaded.get(key) {
-                *id
-            } else {
-                let child = read(&self.dir.join(key))?;
-                let id = self.load(&child)?;
-                self.loaded.insert(key.to_owned(), id);
-                id
-            };
-            externs.push((dep.name.clone(), id, dep.in_prelude));
+            let value = value.trim_start_matches(':');
+            if let Some(name) = value.strip_prefix("rerun-if-env-changed=") {
+                env::var_os(name).hash(&mut hash);
+            } else if let Some(path) = value.strip_prefix("rerun-if-changed=") {
+                fs::metadata(root.join(path))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .hash(&mut hash);
+            }
         }
-        for name in ["core", "alloc", "std", "proc_macro"] {
-            if let Some(&id) = self.loaded.get(name)
-                && !externs.iter().any(|(n, _, _)| n == name)
-            {
-                externs.push((name.to_owned(), id, false));
+        hash.finish().to_string()
+    }
+
+    fn emit(&mut self, id: CrateId, dest: PathBuf, shared: bool) -> Result<(), String> {
+        let mut program = Program::new(Solver::new(&mut self.session), id);
+        program.checked.insert(id);
+        let mut output = codegen::generate(
+            &mut program,
+            Target {
+                shared,
+                ..self.target
+            },
+            !shared,
+        )
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+        output.libraries.extend(self.links[&id].iter().cloned());
+        if !link_object(output, dest, shared, &self.search)? {
+            return Err("native link failed".into());
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, index: usize) -> Result<CrateId, String> {
+        if let Some(&id) = self.loaded.get(&index) {
+            return Ok(id);
+        }
+        let unit = &self.units[index];
+        let t = &unit.target;
+        let root = t
+            .src_path
+            .ancestors()
+            .skip(1)
+            .find(|p| p.join("Cargo.toml").is_file())
+            .ok_or_else(|| format!("no manifest for {}", t.src_path.display()))?
+            .to_owned();
+        let (source, spec) = unit
+            .pkg_id
+            .rsplit_once('#')
+            .ok_or("missing Cargo package ID")?;
+        let (package, version) = spec
+            .rsplit_once('@')
+            .unwrap_or((source.rsplit('/').next().unwrap(), spec));
+        let name = t.name.replace('-', "_");
+        let mut options = Options {
+            root: t.src_path.clone(),
+            edition: t.edition.parse().map_err(|_| "unknown edition")?,
+            crate_types: t.crate_types.clone(),
+            cfg: unit
+                .features
+                .iter()
+                .map(|f| format!("feature={f:?}"))
+                .collect(),
+            env: HashMap::from([
+                ("CARGO_CRATE_NAME".into(), name.clone()),
+                ("CARGO_PKG_NAME".into(), package.to_owned()),
+                ("CARGO_PKG_VERSION".into(), version.to_owned()),
+                ("CARGO_MANIFEST_DIR".into(), root.display().to_string()),
+                (
+                    "CARGO_MANIFEST_PATH".into(),
+                    root.join("Cargo.toml").display().to_string(),
+                ),
+            ]),
+            name,
+            ..Options::default()
+        };
+        if let Some(fields) = self.packages.get(&unit.pkg_id) {
+            options.env.extend(fields.clone());
+        }
+        if t.crate_types.iter().any(|s| s == "bin") {
+            options.env.insert("CARGO_BIN_NAME".into(), t.name.clone());
+        }
+        let (v, pre) = version.split_once('-').unwrap_or((version, ""));
+        let mut parts = v.split('.');
+        for key in ["MAJOR", "MINOR", "PATCH", "PRE"] {
+            let value = if key == "PRE" {
+                pre
+            } else {
+                parts.next().unwrap_or("")
+            };
+            options
+                .env
+                .insert(format!("CARGO_PKG_VERSION_{key}"), value.to_owned());
+        }
+        if unit.pkg_id.starts_with("registry+") && package == "cc" {
+            options.cfg.retain(|s| s != "feature=\"parallel\"");
+        }
+        let mut deps = Vec::new();
+        let mut script = None;
+        for dep in &unit.dependencies {
+            let child = &self.units[dep.index];
+            if child.mode == "run-custom-build" {
+                let build = child
+                    .dependencies
+                    .iter()
+                    .map(|d| d.index)
+                    .find(|&i| self.units[i].pkg_id == unit.pkg_id && self.units[i].mode == "build")
+                    .ok_or_else(|| format!("missing build script for {}", unit.pkg_id))?;
+                script = Some((dep.index, build));
+            } else {
+                deps.push((dep.extern_crate_name.clone(), dep.index, !dep.noprelude));
+            }
+        }
+        let is_std = unit.is_std;
+        let mut externs = Vec::new();
+        for (name, child, prelude) in deps {
+            let id = self.load(child)?;
+            externs.push((name, id, prelude));
+        }
+        if !is_std {
+            for dep in &self.library {
+                if !externs.iter().any(|d| d.0 == dep.0) {
+                    externs.push(dep.clone());
+                }
+            }
+        }
+        if let Some((run, script)) = script {
+            match options.name.as_str() {
+                "libc" | "object" if is_std => {}
+                "compiler_builtins" if is_std => options.cfg.extend(
+                    [
+                        "intrinsics_enabled",
+                        "f16_enabled",
+                        "f128_enabled",
+                        "mem_unaligned",
+                    ]
+                    .map(String::from),
+                ),
+                "std" if is_std => {
+                    options.cfg.push("backtrace_in_libstd".into());
+                    options
+                        .env
+                        .insert("STD_ENV_ARCH".into(), consts::ARCH.into());
+                }
+                _ => self.build_script(run, script, &root, &mut options)?,
             }
         }
         let start = self.session.items.len();
-        let id = self.session.load(options, &self.cfg, &externs);
-        let mut links = options
-            .links
-            .iter()
-            .map(|s| s.rsplit('=').next().unwrap().to_owned())
-            .collect::<std::collections::BTreeSet<_>>();
+        let id = self.session.load(&options, &self.cfg, &externs);
+        let mut links = options.links.iter().cloned().collect::<BTreeSet<_>>();
         for data in &self.session.items[start..] {
             if !matches!(data.item.kind, ItemKind::Extern(..)) {
                 continue;
@@ -148,16 +505,7 @@ impl Graph {
                 if text(0) != "link" {
                     continue;
                 }
-                let mut library = None;
-                let mut raw = false;
-                for i in 1..attr.len().saturating_sub(2) {
-                    match text(i) {
-                        "name" => library = unquote(text(i + 2)),
-                        "kind" => raw = unquote(text(i + 2)).as_deref() == Some("raw-dylib"),
-                        _ => {}
-                    }
-                }
-                if !raw && let Some(name) = library {
+                if let Some((name, false)) = codegen::link_attribute((1..attr.len()).map(text)) {
                     links.insert(name);
                 }
             }
@@ -167,143 +515,152 @@ impl Graph {
         }
         self.links.insert(id, links);
         diagnostics(&self.session).map_err(|e| format!("{}: {e}", options.name))?;
-        if matches!(
-            options.name.as_str(),
-            "core" | "alloc" | "std" | "proc_macro"
-        ) {
-            self.loaded.insert(options.name.clone(), id);
-        }
+        self.loaded.insert(index, id);
         Ok(id)
     }
-}
 
-pub fn compile(
-    manifest: PathBuf,
-    args: Vec<String>,
-    target: Target,
-    cfg: Vec<String>,
-    host: String,
-) -> Result<bool, String> {
-    if args.iter().any(|a| {
-        !matches!(a.as_str(), "--locked" | "--offline" | "--frozen") && !a.starts_with("--package=")
-    }) {
-        return Err(
-            "native workspace supports --package=NAME, --locked, --offline or --frozen".into(),
-        );
-    }
-    let manifest = std::path::absolute(manifest).map_err(|e| e.to_string())?;
-    let out = manifest
-        .parent()
-        .ok_or("invalid manifest path")?
-        .join("target/rushc-native");
-    let dir = out.join("inputs");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let roots = dir.join(format!("roots-{}-{nonce}", std::process::id()));
-    fs::create_dir(&roots).map_err(|e| e.to_string())?;
-    let keys = env::vars_os()
-        .map(|(k, _)| k.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    fs::write(roots.join("environment"), keys.join("\0")).map_err(|e| e.to_string())?;
-    let mut cargo = Command::new("cargo");
-    cargo.arg("check");
-    if !args.iter().any(|a| a.starts_with("--package=")) {
-        cargo.arg("--workspace");
-    }
-    let status = cargo
-        .args(["-Zbuild-std", "--target"])
-        .arg(host)
-        .arg("--target-dir")
-        .arg(out.join("cargo"))
-        .arg("--manifest-path")
-        .arg(manifest)
-        .args(args)
-        .env("RUSTC_BOOTSTRAP", "1")
-        .env("CARGO_PROFILE_DEV_PANIC", "abort")
-        .env(
-            "RUSTC_WRAPPER",
-            env::current_exe().map_err(|e| e.to_string())?,
-        )
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env("RUSHC_CARGO_INPUTS", &dir)
-        .env("RUSHC_CARGO_ROOTS", &roots)
-        .status()
-        .map_err(|e| e.to_string())?;
-    fs::remove_file(roots.join("environment")).map_err(|e| e.to_string())?;
-    let mut inputs = Vec::new();
-    for entry in fs::read_dir(&roots).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
+    fn build_script(
+        &mut self,
+        run: usize,
+        index: usize,
+        root: &Path,
+        options: &mut Options,
+    ) -> Result<(), String> {
+        let package = &options.env["CARGO_PKG_NAME"];
+        let out = self.out.join("build").join(format!("{package}-{run}"));
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let stamp = out.join("rushc-stamp");
+        let cache = out.join("rushc-output");
+        let registry = self.units[run].pkg_id.starts_with("registry+");
+        let text = if let Some(output) = self.scripts.get(&run) {
+            output.clone()
+        } else if registry
+            && let Ok(text) = fs::read_to_string(&cache)
+            && fs::read_to_string(&stamp).is_ok_and(|s| s == self.script_stamp(root, &text))
         {
-            inputs.push(read(&path)?);
-            fs::remove_file(path).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::remove_dir(roots).map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Ok(false);
-    }
-    std::thread::Builder::new()
-        .stack_size(128 << 20)
-        .spawn(move || {
-            let mut graph = Graph {
-                dir,
-                cfg,
-                loaded: HashMap::new(),
-                session: Session::new(),
-                links: HashMap::new(),
-            };
-            let mut targets = Vec::new();
-            for options in inputs {
-                let krate = graph.load(&options)?;
-                targets.push((krate, options));
+            text
+        } else {
+            if stamp.exists() {
+                fs::remove_file(&stamp).map_err(|e| e.to_string())?;
             }
-            if targets.is_empty() {
-                return Err("no binary or cdylib targets found".into());
-            }
-            let mut ok = true;
-            for (krate, options) in targets {
-                let shared = options.crate_types.iter().any(|kind| kind == "cdylib");
-                let name = if shared {
-                    format!(
-                        "{}{}{}",
-                        consts::DLL_PREFIX,
-                        options.name,
-                        consts::DLL_SUFFIX
-                    )
-                } else {
-                    format!(
-                        "{}{}",
-                        options.env.get("CARGO_BIN_NAME").unwrap_or(&options.name),
-                        consts::EXE_SUFFIX
-                    )
-                };
-                eprintln!("   Compiling {name} with rushc");
-                let mut program = Program::new(Solver::new(&mut graph.session), krate);
-                program.checked.insert(krate);
-                match codegen::generate(&mut program, Target { shared, ..target }, !shared) {
-                    Ok(mut output) => {
-                        output.libraries.extend(graph.links[&krate].iter().cloned());
-                        ok &= link_object(output, out.join(name), shared, &options.search)?;
-                    }
-                    Err(error) => {
-                        eprintln!("rushc: {name}: {error}");
-                        graph.session.problems.clear();
-                        ok = false;
-                    }
+            let exe = out.join(format!("build-script{}", consts::EXE_SUFFIX));
+            eprintln!("   Compiling {package} build script with rushc");
+            let id = self.load(index)?;
+            self.emit(id, exe.clone(), false)?;
+            let mut cmd = Command::new(&exe);
+            for dep in &self.units[run].dependencies {
+                if let Some(data) = self.metadata.get(&dep.index) {
+                    cmd.envs(data.iter().map(|(k, v)| (k, v)));
                 }
             }
-            Ok(ok)
-        })
-        .map_err(|e| e.to_string())?
-        .join()
-        .map_err(|_| "internal error compiling workspace")?
+            let mut vars = HashMap::<String, String>::new();
+            for setting in &self.cfg {
+                let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+                let entry = vars
+                    .entry(format!("CARGO_CFG_{}", key.to_ascii_uppercase()))
+                    .or_default();
+                if !entry.is_empty() {
+                    entry.push(',');
+                }
+                entry.push_str(value.trim_matches('"'));
+            }
+            for f in &self.units[index].features {
+                cmd.env(
+                    format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_")),
+                    "1",
+                );
+            }
+            let result = cmd
+                .current_dir(root)
+                .envs(&options.env)
+                .envs(vars)
+                .env("RUSTC", env::current_exe().map_err(|e| e.to_string())?)
+                .env("RUSHC_CARGO_QUERY", "1")
+                .env("TARGET", self.triple)
+                .env("HOST", self.triple)
+                .env("OPT_LEVEL", "0")
+                .env("DEBUG", "true")
+                .env("PROFILE", "debug")
+                .env(
+                    "NUM_JOBS",
+                    std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .to_string(),
+                )
+                .env("CARGO_ENCODED_RUSTFLAGS", "")
+                .env("OUT_DIR", &out)
+                .output()
+                .map_err(|e| format!("{}: {e}", exe.display()))?;
+            if !result.status.success() {
+                return Err(format!(
+                    "{package} build script {}: {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+            String::from_utf8(result.stdout).map_err(|e| e.to_string())?
+        };
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
+        let links = manifest
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(key, _)| key.trim() == "links")
+            .map(|(_, v)| {
+                v.trim()
+                    .trim_matches(['\'', '"'])
+                    .replace('-', "_")
+                    .to_ascii_uppercase()
+            });
+        let mut metadata = Vec::new();
+        options
+            .env
+            .insert("OUT_DIR".into(), out.display().to_string());
+        for line in text.lines() {
+            let Some(line) = line.strip_prefix("cargo:") else {
+                continue;
+            };
+            let Some((key, value)) = line.trim_start_matches(':').split_once('=') else {
+                continue;
+            };
+            match key {
+                "rustc-cfg" => options.cfg.push(value.into()),
+                "rustc-link-lib" => options.links.push(value.into()),
+                "rustc-link-search" => self.search.push(value.into()),
+                "rustc-env" => {
+                    if let Some((k, v)) = value.split_once('=') {
+                        options.env.insert(k.into(), v.into());
+                    }
+                }
+                "error" => return Err(value.into()),
+                _ if let Some(prefix) = &links
+                    && !key.starts_with("rustc-")
+                    && !key.starts_with("rerun-")
+                    && key != "warning" =>
+                {
+                    let (key, value) = if key == "metadata" {
+                        value
+                            .split_once('=')
+                            .ok_or("invalid build script metadata")?
+                    } else {
+                        (key, value)
+                    };
+                    metadata.push((
+                        format!(
+                            "DEP_{prefix}_{}",
+                            key.to_ascii_uppercase().replace('-', "_")
+                        ),
+                        value.to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if registry && !stamp.exists() {
+            fs::write(cache, &text).map_err(|e| e.to_string())?;
+            fs::write(stamp, self.script_stamp(root, &text)).map_err(|e| e.to_string())?;
+        }
+        self.metadata.insert(run, metadata);
+        self.scripts.insert(run, text);
+        Ok(())
+    }
 }

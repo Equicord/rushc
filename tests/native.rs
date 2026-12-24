@@ -1,4 +1,4 @@
-#![cfg(target_arch = "x86_64")]
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use std::fs;
 use std::process::Command;
@@ -16,6 +16,12 @@ fn native_program() {
 unsafe extern "C" { fn putchar(c: i32) -> i32; }
 use core::sync::atomic::{AtomicUsize, Ordering};
 static COUNTER: AtomicUsize = AtomicUsize::new(13);
+struct Symbol(*const core::ffi::c_char, usize);
+unsafe impl Sync for Symbol {}
+static SYMBOL: Symbol = {
+    let Ok(name) = core::ffi::CStr::from_bytes_with_nul(b"example\0") else { panic!() };
+    Symbol(name.as_ptr(), 42)
+};
 const NEXT: fn(u32) -> u32 = |x| x + 1;
 
 struct Point { x: i32, y: i32 }
@@ -50,10 +56,14 @@ impl Drop for Set<'_> { fn drop(&mut self) { *self.0 = 9; } }
 #[track_caller]
 fn line() -> u32 { core::panic::Location::caller().line() }
 fn number() -> i32 { 33 }
-#[cfg(not(target_os="macos"))]
+#[cfg(all(target_arch="x86_64", not(target_os="macos")))]
 core::arch::global_asm!(".globl asm_test", "asm_test:", "jmp {f}", f = sym number);
-#[cfg(target_os="macos")]
+#[cfg(all(target_arch="x86_64",target_os="macos"))]
 core::arch::global_asm!(".globl _asm_test", "_asm_test:", "jmp {f}", f = sym number);
+#[cfg(all(target_arch="aarch64",not(target_os="macos")))]
+core::arch::global_asm!(".globl asm_test", "asm_test:", "b {f}", f = sym number);
+#[cfg(all(target_arch="aarch64",target_os="macos"))]
+core::arch::global_asm!(".globl _asm_test", "_asm_test:", "b {f}", f = sym number);
 unsafe extern "C" { fn asm_test() -> i32; }
 
 fn fib(n: u32) -> u32 {
@@ -68,10 +78,14 @@ fn show(text: &[u8]) {
     }
 }
 
+fn words() -> &'static [&'static str] { &["first", "last"] }
+
 fn main() {
     struct Local;
     impl Local { fn new() -> i32 { 11 } }
     assert!(unsafe { asm_test() } == 33);
+    let list = words();
+    assert!(fib(7) == 13 && list[0] == "first" && list[1] == "last");
     assert!(calc(Point { x: 2, y: 3 }) == 5);
     assert!(calc(ORIGIN) == 9);
     assert!(calc(Point { x: -1, y: 4 }) == 0);
@@ -97,6 +111,7 @@ fn main() {
     let mut count = 4;
     assert!(update(&mut |x| { count += x; count }) == 13);
     assert!(read(&|x| x + count) == 18);
+    assert!(unsafe { *SYMBOL.0 } == 101 && SYMBOL.1 == 42);
     assert!(COUNTER.load(Ordering::Relaxed) == 13);
     assert!(COUNTER.fetch_add(1, Ordering::AcqRel) == 13);
     assert!(COUNTER.compare_exchange(14, 17, Ordering::SeqCst, Ordering::Acquire).is_ok());
@@ -106,6 +121,7 @@ fn main() {
     assert!((-124i8).saturating_sub(10) == -128);
     assert!(9i32.cmp(&10).is_lt());
     let wide = (1u128 << 88) + 9;
+    assert!(wide.swap_bytes() == (9u128 << 120) + (1u128 << 32));
     assert!(wide * 3 >> 88 == 3);
     assert!((wide * 3 + 1) / wide == 3);
     assert!((wide * 3 + 1) % wide == 1);
@@ -178,17 +194,25 @@ pub extern "C" fn cast_wide(x: f64, signed: bool, high: bool) -> u64 {
     if high { (bits >> 64) as u64 } else { bits as u64 }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch="x86_64"))]
 #[repr(C)]
 pub struct Small { a: i32, b: i32 }
-#[cfg(windows)]
+#[cfg(all(windows, target_arch="x86_64"))]
 #[repr(C)]
 pub struct Large { a: i64, b: i64 }
-#[cfg(windows)]
+#[cfg(all(windows, target_arch="x86_64"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large {
     let z = f(y);
     Large { a: (x.a + z.b) as i64, b: (x.b - z.a) as i64 }
+}
+
+#[repr(C)]
+pub struct Triple(i64, i64, i64);
+#[unsafe(no_mangle)]
+pub extern "C" fn rotate(x: Triple, n: i64, f: extern "C" fn(Triple) -> Triple) -> Triple {
+    let y = f(x);
+    Triple(y.1, y.2, y.0 + n)
 }
 "#,
     )
@@ -201,8 +225,12 @@ struct Small { a: i32, b: i32 }
 #[repr(C)]
 struct Large { a: i64, b: i64 }
 extern "C" fn convert(y: Large) -> Small { Small { a: y.a as i32, b: y.b as i32 } }
+#[repr(C)]
+struct Triple(i64, i64, i64);
+extern "C" fn reverse(x: Triple) -> Triple { Triple(x.2, x.1, x.0) }
 unsafe extern "C" {
-    #[cfg(windows)]
+    fn rotate(x: Triple, n: i64, f: extern "C" fn(Triple) -> Triple) -> Triple;
+    #[cfg(all(windows, target_arch="x86_64"))]
     fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large;
     fn calculate(x: i32, y: i32) -> i32;
     fn scale(x: f64, y: f64) -> f64;
@@ -210,6 +238,8 @@ unsafe extern "C" {
 }
 
 fn main() {
+    let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
+    assert_eq!((y.0, y.1, y.2), (5, 3, 16));
     for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 1.75, -3.9, 1e21, -1e26, 1e38, -1e39, 1e40] {
         for signed in [false, true] {
             let expected = if signed { (x as i128) as u128 } else { x as u128 };
@@ -218,7 +248,7 @@ fn main() {
             assert_eq!((high << 64) | low, expected, "{x} signed={signed}");
         }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, target_arch="x86_64"))]
     {
         let result = unsafe { transform(Small {a: 4, b: 9}, Large {a: 5, b: 7}, convert) };
         assert_eq!((result.a, result.b), (11, 4));
@@ -282,6 +312,7 @@ fn native_workspace() {
 name = "test-app"
 edition = "2024"
 version = "0.0.1"
+repository = "https://example.org/test"
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
@@ -310,21 +341,33 @@ pub extern "C" fn api(a: i32, b: i32) -> i32 { numbers::sum(a, b) }
     fs::write(
         dir.join("build.rs"),
         r#"
-fn main() { println!("cargo:rustc-env=TEST_VALUE=hello"); }
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let file = std::path::Path::new(&out).join("value.rs");
+    std::fs::write(&file, "42").unwrap();
+    println!("cargo:rerun-if-changed={}", file.display());
+    println!("cargo:rustc-env=TEST_VALUE=hello");
+}
 "#,
     )
     .unwrap();
     let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
     compile
         .current_dir(&dir)
-        .args(["native", "--manifest-path", "Cargo.toml", "--offline"]);
+        .env("RUSTC", dir.join("missing-rustc"))
+        .args(["native", "--manifest-path", "Cargo.toml"]);
     let target = dir.join("target/rushc-native");
     for n in [23, 42] {
+        if n == 42 {
+            compile.args(["--locked", "--offline"]);
+        }
         fs::write(
             dir.join("src/main.rs"),
             format!(
                 r#"
 fn main() -> i32 {{
+    assert!(env!("CARGO_PKG_REPOSITORY") == "https://example.org/test");
+    assert!(include!(concat!(env!("OUT_DIR"), "/value.rs")) == 42);
     let mut items = Vec::new();
     for i in 0..48 {{ items.push(i); }}
     assert!(items[47] == 47);

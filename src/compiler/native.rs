@@ -5,13 +5,14 @@ use super::object::{Arch, Os};
 use super::program::Program;
 use super::resolve::Session;
 use super::solve::Solver;
+use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod workspace;
-pub use workspace::record;
+pub use workspace::query;
 
 pub fn diagnostics(session: &Session) -> Result<(), String> {
     if let Some(error) = session.problems.first() {
@@ -29,8 +30,7 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
     if args.peek().is_some_and(|arg| arg == "--manifest-path") {
         args.next();
         let manifest = args.next().ok_or("missing manifest path")?;
-        let (target, _, cfg, host) = configuration(&Options::default(), true)?;
-        return workspace::compile(manifest.into(), args.collect(), target, cfg, host);
+        return workspace::compile(manifest.into(), args.collect());
     }
     let mut options = Options::parse(args)?;
     options.no_std = true;
@@ -54,7 +54,16 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
     {
         return Err("native expects a standalone Rust file with --emit=obj or --emit=link".into());
     }
-    let (target, sysroot, cfg, _) = configuration(&options, link)?;
+    let host = host()?;
+    let triple = options.target.as_deref().unwrap_or(host);
+    if link && triple != host {
+        return Err("use --emit=obj for a different target".into());
+    }
+    let (target, cfg) = configuration(triple)?;
+    let sysroot = match options.sysroot.clone() {
+        Some(p) => p,
+        None => sysroot()?,
+    };
     let os = target.os;
     let dest = options.output.take().unwrap_or_else(|| {
         let file = if link {
@@ -108,68 +117,128 @@ pub fn compile(args: Vec<OsString>) -> Result<bool, String> {
     link_object(bytes, dest, false, &[])
 }
 
-fn configuration(
-    options: &Options,
-    link: bool,
-) -> Result<(Target, PathBuf, Vec<String>, String), String> {
-    let mut query = Command::new("rustc");
-    query.env("RUSTC_BOOTSTRAP", "1");
-    query.args([
-        "--print",
-        "host-tuple",
-        "--print",
-        "sysroot",
-        "--print",
-        "cfg",
-        "-Cpanic=abort",
-    ]);
-    if let Some(triple) = &options.target {
-        query.arg("--target").arg(triple);
+fn host() -> Result<&'static str, String> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "windows") if cfg!(target_env = "msvc") => Ok("x86_64-pc-windows-msvc"),
+        ("aarch64", "windows") if cfg!(target_env = "msvc") => Ok("aarch64-pc-windows-msvc"),
+        ("x86_64", "linux") if cfg!(target_env = "gnu") => Ok("x86_64-unknown-linux-gnu"),
+        ("aarch64", "linux") if cfg!(target_env = "gnu") => Ok("aarch64-unknown-linux-gnu"),
+        ("x86_64", "macos") => Ok("x86_64-apple-darwin"),
+        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
+        _ => Err("native builds require x64 or ARM64 on Windows MSVC, Linux GNU or macOS".into()),
     }
-    if let Some(root) = &options.sysroot {
-        query.arg("--sysroot").arg(root);
-    }
-    let output = query
-        .output()
-        .map_err(|e| format!("cannot query the Rust toolchain: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().into());
-    }
-    let config = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-    let mut lines = config.lines();
-    let host = lines.next().ok_or("missing Rust host triple")?;
-    if link
-        && options
-            .target
-            .as_deref()
-            .is_some_and(|target| target != host)
+}
+
+fn sysroot() -> Result<PathBuf, String> {
+    let sysroot = if let Some(root) = env::var_os("RUSHC_SYSROOT") {
+        PathBuf::from(root)
+    } else if let Some(bundled) = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(Path::to_owned))
+        && bundled
+            .join("lib/rustlib/src/rust/library/core/src/lib.rs")
+            .is_file()
     {
-        return Err("use --emit=obj for a different target".into());
+        bundled
+    } else {
+        let result = Command::new("rustup")
+            .args(["which", "cargo"])
+            .output()
+            .map_err(
+                |_| "set RUSHC_SYSROOT to the directory containing lib/rustlib/src/rust/library",
+            )?;
+        Path::new(
+            std::str::from_utf8(&result.stdout)
+                .map_err(|e| e.to_string())?
+                .trim(),
+        )
+        .ancestors()
+        .nth(2)
+        .ok_or("set RUSHC_SYSROOT to a toolchain with rust-src")?
+        .to_owned()
+    };
+    if !sysroot
+        .join("lib/rustlib/src/rust/library/core/src/lib.rs")
+        .is_file()
+    {
+        return Err(format!("missing rust-src in {}", sysroot.display()));
     }
-    let sysroot = PathBuf::from(lines.next().ok_or("missing Rust sysroot")?);
-    let cfg: Vec<String> = lines.map(String::from).collect();
-    let setting = |name: &str| {
-        cfg.iter().find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key == name).then(|| value.trim_matches('"'))
-        })
+
+    Ok(sysroot)
+}
+
+fn configuration(triple: &str) -> Result<(Target, Vec<String>), String> {
+    let (cpu, system) = triple.split_once('-').ok_or("invalid target triple")?;
+    let arch = match cpu {
+        "x86_64" => Arch::X64,
+        "aarch64" => Arch::Arm64,
+        _ => return Err(format!("unsupported architecture {cpu}")),
     };
-    if setting("target_arch") != Some("x86_64") || setting("target_pointer_width") != Some("64") {
-        return Err("native requires a 64-bit x86 target".into());
+    let (os, platform, family, format, vendor, abi) = match system {
+        "pc-windows-msvc" => (Os::Windows, "windows", "windows", "coff", "pc", "msvc"),
+        "unknown-linux-gnu" => (Os::Linux, "linux", "unix", "elf", "unknown", "gnu"),
+        "apple-darwin" => (Os::MacOs, "macos", "unix", "macho", "apple", ""),
+        _ => return Err(format!("unsupported target {triple}")),
+    };
+    let mut cfg = vec![
+        family.to_owned(),
+        format!("target_family={:?}", family),
+        format!("target_os={:?}", platform),
+        format!("target_env={abi:?}"),
+        format!("target_vendor={vendor:?}"),
+        format!("target_object_format={format:?}"),
+    ];
+    cfg.extend(
+        [
+            "debug_assertions",
+            "fmt_debug=\"full\"",
+            "overflow_checks",
+            "panic=\"abort\"",
+            "relocation_model=\"pic\"",
+            "target_abi=\"\"",
+            "target_endian=\"little\"",
+            "target_pointer_width=\"64\"",
+            "target_has_atomic",
+            "target_has_atomic_load_store",
+            "target_has_threads",
+            "target_thread_local",
+            "target_has_reliable_f128",
+            "target_has_reliable_f16",
+            "target_has_reliable_f16_math",
+            "ub_checks",
+        ]
+        .map(String::from),
+    );
+    cfg.push(format!("target_arch={cpu:?}"));
+    for feature in if arch == Arch::X64 {
+        &["fxsr", "sse", "sse2", "x87"][..]
+    } else {
+        &["neon"][..]
+    } {
+        cfg.push(format!("target_feature={feature:?}"));
     }
-    let os = match setting("target_os") {
-        Some("windows") => Os::Windows,
-        Some("linux") => Os::Linux,
-        Some("macos") => Os::MacOs,
-        _ => return Err("native supports Windows, Linux and macOS".into()),
-    };
-    let target = Target {
-        arch: Arch::X64,
-        os,
-        features: Features::default(),
-        shared: false,
-    };
-    Ok((target, sysroot, cfg, host.into()))
+    if os == Os::Windows && arch == Arch::X64 {
+        for feature in ["cmpxchg16b", "lahfsahf", "sse3"] {
+            cfg.push(format!("target_feature={feature:?}"));
+        }
+    }
+    for width in ["8", "16", "32", "64", "128", "ptr"] {
+        if width == "128" && arch == Arch::X64 && os == Os::Linux {
+            continue;
+        }
+        for kind in ["atomic", "atomic_load_store", "atomic_primitive_alignment"] {
+            cfg.push(format!("target_has_{kind}={width:?}"));
+        }
+    }
+    Ok((
+        Target {
+            arch,
+            os,
+            features: Features::default(),
+            shared: false,
+        },
+        cfg,
+    ))
 }
 
 fn link_object(
@@ -191,7 +260,7 @@ fn link_object(
             }
         }));
         if cfg!(target_env = "msvc") {
-            cc.args(["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]);
+            cc.arg(format!("--target={}", host()?)).arg("-fuse-ld=lld");
         }
         if shared {
             cc.arg("-shared");
@@ -200,10 +269,19 @@ fn link_object(
         for path in search {
             if let Some(path) = path.strip_prefix("native=") {
                 cc.arg("-L").arg(path);
+            } else if let Some(path) = path.strip_prefix("framework=") {
+                cc.arg("-F").arg(path);
             }
         }
-        for name in output.libraries {
-            cc.arg(format!("-l{name}"));
+        for link in output.libraries {
+            let (kind, name) = link.split_once('=').unwrap_or(("", &link));
+            if kind.starts_with("framework") {
+                cc.arg("-framework").arg(name);
+            } else if cfg!(target_os = "linux") && kind.contains("+verbatim") {
+                cc.arg(format!("-l:{name}"));
+            } else {
+                cc.arg(format!("-l{name}"));
+            }
         }
         for (i, (dll, names)) in output.imports.into_iter().enumerate() {
             if dll.contains(['\r', '\n', '"'])
@@ -219,7 +297,15 @@ fn link_object(
             }
             fs::write(&def, contents).map_err(|e| e.to_string())?;
             let status = Command::new("llvm-dlltool")
-                .args(["-m", "i386:x86-64", "-d"])
+                .args([
+                    "-m",
+                    if cfg!(target_arch = "aarch64") {
+                        "arm64"
+                    } else {
+                        "i386:x86-64"
+                    },
+                    "-d",
+                ])
                 .arg(def)
                 .arg("-l")
                 .arg(&lib)
