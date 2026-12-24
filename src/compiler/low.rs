@@ -6,6 +6,7 @@ mod interpret;
 mod print;
 #[cfg(test)]
 pub mod random;
+pub mod split;
 
 use super::object::{Arch, Os, SymbolId};
 use std::ops::Range;
@@ -415,6 +416,13 @@ pub enum Inst {
         left: Reg,
         right: Reg,
     },
+    VectorShift {
+        op: Binary,
+        lane: Lane,
+        out: Reg,
+        value: Reg,
+        amount: Value,
+    },
     VectorMulAdd {
         lane: Lane,
         out: Reg,
@@ -627,7 +635,7 @@ pub enum FrameUse {
     NoUnwindInfo,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub signature: SignatureId,
     pub features: Features,
@@ -755,12 +763,23 @@ impl Type {
 
 impl Lane {
     pub fn bytes(self) -> u32 {
+        self.ty().bytes()
+    }
+
+    pub fn ty(self) -> Type {
         match self {
-            Lane::I8 => 1,
-            Lane::I16 | Lane::F16 => 2,
-            Lane::I32 | Lane::F32 => 4,
-            Lane::I64 | Lane::F64 => 8,
+            Lane::I8 => Type::I8,
+            Lane::I16 => Type::I16,
+            Lane::I32 => Type::I32,
+            Lane::I64 => Type::I64,
+            Lane::F16 => Type::F16,
+            Lane::F32 => Type::F32,
+            Lane::F64 => Type::F64,
         }
+    }
+
+    pub fn is_int(self) -> bool {
+        self.ty().is_int()
     }
 }
 
@@ -794,6 +813,7 @@ impl Inst {
             | Inst::Insert { .. }
             | Inst::VectorUnary { .. }
             | Inst::VectorBinary { .. }
+            | Inst::VectorShift { .. }
             | Inst::VectorMulAdd { .. }
             | Inst::VectorSaturating { .. }
             | Inst::VectorCompare { .. }
@@ -926,6 +946,7 @@ impl Function {
                 visit(left);
                 visit(right);
             }
+            Inst::VectorShift { value, amount, .. } => values(&[Value::Reg(value), amount]),
             Inst::VectorSelect { mask, yes, no, .. } => {
                 visit(mask);
                 visit(yes);
@@ -964,6 +985,7 @@ impl Function {
             | Inst::Insert { out, .. }
             | Inst::VectorUnary { out, .. }
             | Inst::VectorBinary { out, .. }
+            | Inst::VectorShift { out, .. }
             | Inst::VectorMulAdd { out, .. }
             | Inst::VectorSaturating { out, .. }
             | Inst::VectorCompare { out, .. }

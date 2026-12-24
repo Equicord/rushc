@@ -24,6 +24,7 @@ pub struct Random(pub u64);
 pub struct Options {
     pub os: Os,
     pub size: u32,
+    pub vector_bytes: u32,
     pub floats: bool,
     pub unwinding: bool,
     pub merge: bool,
@@ -318,9 +319,15 @@ impl Builder<'_> {
             });
         }
         self.fresh(blob);
-        let count = 1 + self.random.below(self.options.size);
-        for _ in 0..count {
-            self.statement(0);
+        if self.options.vector_bytes == 0 {
+            let count = 1 + self.random.below(self.options.size);
+            for _ in 0..count {
+                self.statement(0);
+            }
+        } else if first {
+            for at in 0..16 {
+                self.vector(blob, at);
+            }
         }
         if first {
             let mut offset = VARIABLES as i32;
@@ -904,6 +911,320 @@ impl Builder<'_> {
             Some(known) if self.random.chance(80) => known,
             _ => self.reg(ty),
         }
+    }
+
+    fn vector(&mut self, blob: Reg, at: i32) {
+        let width = 8 << self.random.below(self.options.vector_bytes.ilog2() - 2);
+        let ty = split::vector_of(width);
+        let kind = self.random.below(24);
+        let lanes = [
+            Lane::I8,
+            Lane::I16,
+            Lane::I32,
+            Lane::I64,
+            Lane::F32,
+            Lane::F64,
+        ];
+        let lane = match kind {
+            16..=19 => self.random.pick(&lanes),
+            20.. => self.random.pick(&lanes[4..]),
+            _ => self.random.pick(&lanes[..4]),
+        };
+        let count = width / lane.bytes();
+        let address = |offset| Addr {
+            base: Base::Reg(blob),
+            index: None,
+            offset,
+        };
+        let [left, right] = [0, 512].map(|base| {
+            let out = self.reg(ty);
+            let addr = address(base + self.random.below(448) as i32);
+            self.push(Inst::Load {
+                out,
+                addr,
+                volatile: false,
+            });
+            if kind >= 20 {
+                let value = out;
+                let out = self.reg(ty);
+                let from = if lane == Lane::F32 {
+                    Lane::I32
+                } else {
+                    Lane::I64
+                };
+                self.push(Inst::VectorConvert {
+                    op: Convert::SignedToFloat,
+                    from,
+                    to: lane,
+                    out,
+                    value,
+                });
+                out
+            } else {
+                out
+            }
+        });
+        let index = self.random.below(count) as u8;
+        let mut to = lane;
+        if (16..20).contains(&kind) {
+            loop {
+                to = self.random.pick(&lanes);
+                if (lane.is_int() || to.is_int())
+                    && (8..=self.options.vector_bytes).contains(&(count * to.bytes()))
+                {
+                    break;
+                }
+            }
+        }
+        let result = match kind {
+            0 | 1 => lane.ty(),
+            2 => Type::I64,
+            16..=19 => split::vector_of(count * to.bytes()),
+            _ => ty,
+        };
+        let out = self.reg(result);
+        let inst = match kind {
+            16..=19 => {
+                let signed = self.random.chance(50);
+                let op = match (lane.is_int(), to.is_int()) {
+                    (true, true) if lane.bytes() >= to.bytes() => Convert::Truncate,
+                    (true, true) if signed => Convert::SignExtend,
+                    (true, true) => Convert::ZeroExtend,
+                    (false, true) if signed => Convert::FloatToSigned,
+                    (false, true) => Convert::FloatToUnsigned,
+                    _ if signed => Convert::SignedToFloat,
+                    _ => Convert::UnsignedToFloat,
+                };
+                Inst::VectorConvert {
+                    op,
+                    from: lane,
+                    to,
+                    out,
+                    value: left,
+                }
+            }
+            20 => Inst::VectorUnary {
+                op: self.random.pick(&[
+                    Unary::FloatNeg,
+                    Unary::FloatAbs,
+                    Unary::Floor,
+                    Unary::Ceil,
+                    Unary::Truncate,
+                    Unary::RoundEven,
+                ]),
+                lane,
+                out,
+                value: left,
+            },
+            21 => Inst::VectorCompare {
+                cond: self.condition(lane.ty()),
+                lane,
+                out,
+                left,
+                right,
+            },
+            22 => Inst::VectorMulAdd {
+                lane,
+                out,
+                a: left,
+                b: right,
+                c: left,
+            },
+            23 => Inst::VectorBinary {
+                op: self.random.pick(&[
+                    Binary::FloatAdd,
+                    Binary::FloatSub,
+                    Binary::FloatMul,
+                    Binary::CopySign,
+                ]),
+                lane,
+                out,
+                left,
+                right,
+            },
+            0 => Inst::Extract {
+                lane,
+                out,
+                vector: left,
+                index,
+            },
+            1 => {
+                let op = self.random.pick(&[
+                    Reduce::Add,
+                    Reduce::Mul,
+                    Reduce::And,
+                    Reduce::Or,
+                    Reduce::Xor,
+                    Reduce::MinSigned,
+                    Reduce::MaxSigned,
+                    Reduce::MinUnsigned,
+                    Reduce::MaxUnsigned,
+                ]);
+                Inst::Reduce {
+                    op,
+                    lane,
+                    out,
+                    value: left,
+                }
+            }
+            2 => Inst::Bitmask {
+                lane,
+                out,
+                value: left,
+            },
+            3 | 4 => {
+                let value = self.reg(lane.ty());
+                self.push(Inst::Extract {
+                    lane,
+                    out: value,
+                    vector: right,
+                    index,
+                });
+                if kind == 3 {
+                    Inst::Splat { lane, out, value }
+                } else {
+                    Inst::Insert {
+                        lane,
+                        out,
+                        vector: left,
+                        value,
+                        index,
+                    }
+                }
+            }
+            5 => {
+                let indices = List {
+                    start: self.function.bytes.len() as u32,
+                    len: count,
+                };
+                for _ in 0..count {
+                    self.function.bytes.push(self.random.below(count * 2) as u8);
+                }
+                Inst::Shuffle {
+                    lane,
+                    out,
+                    left,
+                    right,
+                    indices,
+                }
+            }
+            6 | 7 => {
+                let cond = self.condition(lane.ty());
+                let mask = if kind == 6 { out } else { self.reg(ty) };
+                let cmp = Inst::VectorCompare {
+                    cond,
+                    lane,
+                    out: mask,
+                    left,
+                    right,
+                };
+                if kind == 6 {
+                    cmp
+                } else {
+                    self.push(cmp);
+                    Inst::VectorSelect {
+                        lane,
+                        out,
+                        mask,
+                        yes: left,
+                        no: right,
+                    }
+                }
+            }
+            8 | 9 => {
+                let op = self.random.pick(&[
+                    Unary::Neg,
+                    Unary::Not,
+                    Unary::SwapBytes,
+                    Unary::ReverseBits,
+                    Unary::CountOnes,
+                    Unary::LeadingZeros,
+                    Unary::TrailingZeros,
+                ]);
+                Inst::VectorUnary {
+                    op,
+                    lane,
+                    out,
+                    value: left,
+                }
+            }
+            10 => {
+                let op = self.random.pick(&[
+                    Overflow::AddSigned,
+                    Overflow::SubSigned,
+                    Overflow::MulSigned,
+                    Overflow::AddUnsigned,
+                    Overflow::SubUnsigned,
+                    Overflow::MulUnsigned,
+                ]);
+                Inst::VectorSaturating {
+                    op,
+                    lane,
+                    out,
+                    left,
+                    right,
+                }
+            }
+            11 | 12 => {
+                let op = self.random.pick(&[
+                    Binary::Shl,
+                    Binary::ShrSigned,
+                    Binary::ShrUnsigned,
+                    Binary::RotateLeft,
+                    Binary::RotateRight,
+                ]);
+                let amount = if kind == 11 {
+                    Value::Bits(self.random.bits(lane.ty()))
+                } else {
+                    let shift = self.reg(lane.ty());
+                    self.push(Inst::Extract {
+                        lane,
+                        out: shift,
+                        vector: right,
+                        index,
+                    });
+                    Value::Reg(shift)
+                };
+                Inst::VectorShift {
+                    op,
+                    lane,
+                    out,
+                    value: left,
+                    amount,
+                }
+            }
+            _ => {
+                let op = self.random.pick(&[
+                    Binary::Add,
+                    Binary::Sub,
+                    Binary::Mul,
+                    Binary::MulHighSigned,
+                    Binary::MulHighUnsigned,
+                    Binary::And,
+                    Binary::Or,
+                    Binary::Xor,
+                    Binary::Shl,
+                    Binary::ShrSigned,
+                    Binary::ShrUnsigned,
+                    Binary::RotateLeft,
+                    Binary::RotateRight,
+                ]);
+                Inst::VectorBinary {
+                    op,
+                    lane,
+                    out,
+                    left,
+                    right,
+                }
+            }
+        };
+        self.push(inst);
+        self.push(Inst::Store {
+            ty: result,
+            addr: address(1024 + at * 64),
+            value: Value::Reg(out),
+            volatile: false,
+        });
     }
 
     fn statement(&mut self, depth: u32) {

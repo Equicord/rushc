@@ -2,6 +2,7 @@ use super::call::{Abi, ArgPlace, Layout, Move, X64Rules};
 use super::encode::*;
 use super::features::{self, *};
 use super::unwind::Step;
+use super::vector::native;
 use super::{Assembler, Cond, Label, Place as Bound};
 use crate::compiler::low::{self, *};
 use crate::compiler::object::{Os, RelocKind, SymbolId};
@@ -87,6 +88,7 @@ pub struct Emitter<'a> {
     pub os: Os,
     pub features: Features,
     pub avx: bool,
+    pub wide: bool,
     pub s: &'a mut Scratch,
     pub abi: Abi,
     pub frame: Frame,
@@ -115,6 +117,18 @@ pub fn compile(
         features,
         ..*target
     };
+    let widest = function.regs.iter().map(|it| it.bytes()).max().unwrap_or(0);
+    if widest > 16 && !features.has(if widest == 32 { AVX } else { AVX512F }) {
+        return Err(format!(
+            "vectors of {widest} bytes need a target feature that is not enabled"
+        ));
+    }
+    let split = if widest > 8 || function.regs.contains(&Type::V64) {
+        function.split(&|inst, lanes| native(function, inst, lanes, features))
+    } else {
+        None
+    };
+    let function = split.as_ref().unwrap_or(function);
     let windows = target.os == Os::Windows;
     if windows && !function.pads.is_empty() {
         abi.saved |= Abi::of(Convention::C, target.os).saved;
@@ -143,6 +157,7 @@ pub fn compile(
         os: target.os,
         features,
         avx: features.has(AVX),
+        wide: widest > 16,
         s: scratch,
         abi,
         frame: Frame::default(),
@@ -766,7 +781,10 @@ impl Emitter<'_> {
             } => self.fence(),
             Inst::Fence { .. } => {}
             Inst::Breakpoint => self.s.asm.bytes.push(0xcc),
-            _ => self.fail(format!("{inst:?} is not supported")),
+            Inst::Asm(_) | Inst::Machine { .. } => {
+                self.fail(format!("{inst:?} is not supported"));
+            }
+            _ => self.vector_inst(inst),
         }
     }
 
@@ -1084,8 +1102,10 @@ mod tests {
     use crate::compiler::object::Arch;
     use std::time::Instant;
 
-    const LEVELS: [(&str, &[&str]); 3] = [
+    const LEVELS: [(&str, &[&str]); 5] = [
         ("base", &["cmpxchg16b"]),
+        ("sse", &["sse4.2", "cmpxchg16b"]),
+        ("avx", &["avx", "cmpxchg16b"]),
         (
             "v3",
             &[
@@ -1117,6 +1137,9 @@ mod tests {
 
     fn fuzz(os: Os, kind: &str) {
         for (level, names) in LEVELS {
+            if kind != "vectors" && matches!(level, "sse" | "avx") {
+                continue;
+            }
             let mut enabled = Features::default();
             for name in names {
                 enabled.0 |= features::lookup(name).unwrap().0;
@@ -1130,6 +1153,15 @@ mod tests {
             let options = Options {
                 os,
                 size: 40,
+                vector_bytes: if kind == "vectors" {
+                    match level {
+                        "base" | "sse" => 16,
+                        "avx" | "v3" => 32,
+                        _ => 64,
+                    }
+                } else {
+                    0
+                },
                 floats: kind != "ints",
                 unwinding: kind == "unwinding",
                 merge: level == "v3",
@@ -1159,6 +1191,7 @@ mod tests {
             let options = Options {
                 os: Os::Windows,
                 size,
+                vector_bytes: 0,
                 floats,
                 unwinding: false,
                 merge: false,
@@ -1192,6 +1225,18 @@ mod tests {
     #[ignore]
     fn windows_integers() {
         fuzz(Os::Windows, "ints");
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_vectors() {
+        fuzz(Os::Windows, "vectors");
+    }
+
+    #[test]
+    #[ignore]
+    fn linux_vectors() {
+        fuzz(Os::Linux, "vectors");
     }
 
     #[test]

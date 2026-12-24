@@ -2,6 +2,7 @@ use super::emit::*;
 use super::encode::*;
 use super::features::*;
 use super::integer::power_of_two;
+use super::vector::{FOURTH, THIRD, needs_temporaries};
 use crate::compiler::low::*;
 use crate::compiler::object::Os;
 use crate::compiler::regalloc::{Clobbers, Place, Rules};
@@ -324,6 +325,10 @@ impl Rules for X64Rules<'_> {
             _ if calls_helper(function, inst, &self.target) => {
                 destroyed(Abi::of(Convention::C, self.target.os))
             }
+            _ if needs_temporaries(function, inst, self.target.features) => Clobbers {
+                early: 1 << THIRD | 1 << FOURTH,
+                ..Clobbers::default()
+            },
             _ => Clobbers::default(),
         }
     }
@@ -485,6 +490,7 @@ impl Emitter<'_> {
                 Callee::Symbol(_) => Rm::Reg(R11),
             };
         self.shuffle();
+        self.clear_upper(&function.signatures[signature as usize].params);
         for (register, other) in twice.into_iter().flatten() {
             self.move_between(other, register);
         }
@@ -525,6 +531,7 @@ impl Emitter<'_> {
             });
         }
         self.shuffle();
+        self.clear_upper(&[]);
         let catch = self.helper(Helper::Catch);
         self.s.asm.call(catch);
         self.called(None);
@@ -593,7 +600,14 @@ impl Emitter<'_> {
             });
         }
         self.shuffle();
+        self.clear_upper(&signature.results);
         self.epilogue();
+    }
+
+    pub fn clear_upper(&mut self, given: &[Param]) {
+        if self.wide && given.iter().all(|it| it.ty.bytes() <= 16) {
+            self.s.asm.bytes.extend_from_slice(&[0xc5, 0xf8, 0x77]);
+        }
     }
 
     pub fn shuffle(&mut self) {

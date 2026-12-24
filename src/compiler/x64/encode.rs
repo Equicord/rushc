@@ -24,6 +24,7 @@ pub struct Simd {
     pub map: u8,
     pub opcode: u8,
     pub wide: Wide,
+    pub evex: bool,
     pub mask: u8,
     pub zero: bool,
 }
@@ -194,7 +195,7 @@ impl Assembler {
         let highest = reg
             .max(other)
             .max(if let Rm::Reg(it) = rm { it } else { 0 });
-        if length == 64 || op.mask != 0 || highest >= 16 {
+        if length == 64 || op.evex || op.mask != 0 || highest >= 16 {
             let wide = ((op.wide != Wide::No) as u8) << 7;
             self.bytes.extend_from_slice(&[
                 0x62,

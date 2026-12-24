@@ -13,14 +13,16 @@ pub const fn simd(prefix: u8, map: u8, opcode: u8) -> Simd {
         map,
         opcode,
         wide: Wide::No,
+        evex: false,
         mask: 0,
         zero: false,
     }
 }
 
-const AND: Simd = simd(0, 1, 0x54);
-const OR: Simd = simd(0, 1, 0x56);
-const XOR: Simd = simd(0, 1, 0x57);
+pub const AND: Simd = simd(0, 1, 0x54);
+pub const AND_NOT: Simd = simd(0, 1, 0x55);
+pub const OR: Simd = simd(0, 1, 0x56);
+pub const XOR: Simd = simd(0, 1, 0x57);
 const TO_VECTOR: u8 = 0x6e;
 const FROM_VECTOR: u8 = 0x7e;
 
@@ -63,7 +65,7 @@ impl Emitter<'_> {
         self.legacy(op, to & 31, masked, tail);
     }
 
-    fn legacy(&mut self, op: Simd, reg: u8, rm: Rm, tail: u8) {
+    pub fn legacy(&mut self, op: Simd, reg: u8, rm: Rm, tail: u8) {
         let prefix = [0, 0x66, 0xf3, 0xf2][op.prefix as usize];
         let map = [0, 0x0f00, 0x0f_3800, 0x0f_3a00][op.map as usize];
         let rex = if op.wide == Wide::Always { 0x48 } else { 0 };
@@ -80,7 +82,7 @@ impl Emitter<'_> {
 
     pub fn swap_vectors(&mut self, ty: Type, a: u8, b: u8) {
         for (to, by) in [(a, b), (b, a), (a, b)] {
-            self.simd3(XOR, ty, to, to, Rm::Reg(by), 0);
+            self.join(XOR, ty, to, to, by);
         }
     }
 
@@ -143,11 +145,11 @@ impl Emitter<'_> {
         }
     }
 
-    fn enter_vector(&mut self, size: u8, to: u8, from: Rm) {
+    pub fn enter_vector(&mut self, size: u8, to: u8, from: Rm) {
         self.exchange_class(TO_VECTOR, size, to, from);
     }
 
-    fn leave_vector(&mut self, size: u8, to: u8, from: u8) {
+    pub fn leave_vector(&mut self, size: u8, to: u8, from: u8) {
         self.exchange_class(FROM_VECTOR, size, from, Rm::Reg(to));
     }
 
@@ -208,13 +210,13 @@ impl Emitter<'_> {
         }
     }
 
-    pub fn pattern(&mut self, ty: Type, bits: u64) -> Rm {
+    pub fn pattern(&mut self, ty: Type, lane: Type, bits: u64) -> Rm {
         let mut bytes = [0; 16];
-        let size = ty.bytes() as usize;
+        let size = lane.bytes() as usize;
         for part in bytes.chunks_exact_mut(size) {
             part.copy_from_slice(&bits.to_le_bytes()[..size]);
         }
-        Rm::Mem(self.literal(&bytes))
+        self.repeated(ty, bytes)
     }
 
     pub fn float_unary(&mut self, op: Unary, out: Reg, value: Reg) {
@@ -228,7 +230,7 @@ impl Emitter<'_> {
                     Unary::FloatNeg => (XOR, sign),
                     _ => (AND, sign - 1),
                 };
-                let by = self.pattern(ty, bits);
+                let by = self.pattern(Type::V128, ty, bits);
                 self.simd3(op, Type::V128, to, from, by, 0);
             }
             _ => {
@@ -295,9 +297,9 @@ impl Emitter<'_> {
             let sign = 1 << (ty.bytes() * 8 - 1);
             self.fetch_vector(self.first, left, ty);
             self.fetch_vector(self.second, right, ty);
-            let bits = self.pattern(ty, sign - 1);
+            let bits = self.pattern(Type::V128, ty, sign - 1);
             self.simd3(AND, Type::V128, self.first, self.first, bits, 0);
-            let bits = self.pattern(ty, sign);
+            let bits = self.pattern(Type::V128, ty, sign);
             self.simd3(AND, Type::V128, self.second, self.second, bits, 0);
             let sign = Rm::Reg(self.second);
             self.simd3(OR, Type::V128, self.first, self.first, sign, 0);
@@ -579,7 +581,7 @@ impl Emitter<'_> {
                     .sized(8, 0x0f40 | Test::Parity as u32, RAX, Rm::Reg(R11), 0);
             }
             _ => {
-                let zero = self.pattern(float, 0);
+                let zero = self.pattern(Type::V128, float, 0);
                 self.simd3(scalar(float, 0x5f), float, first, source, zero, 0);
                 if width < 32 {
                     let high = bits(mask(ty) as f64);
@@ -731,7 +733,7 @@ impl Emitter<'_> {
     fn double_to_half(&mut self, out: Reg, from: u8) {
         let [first, second] = [self.first, self.second];
         self.leave_vector(8, R11, from);
-        let magnitude = self.pattern(Type::F64, u64::MAX >> 1);
+        let magnitude = self.pattern(Type::V128, Type::F64, u64::MAX >> 1);
         self.simd3(AND, Type::V128, second, from, magnitude, 0);
         self.scalar_unary(scalar(Type::F64, 0x5a), first, Rm::Reg(second), 0);
         self.leave_vector(4, RAX, first);

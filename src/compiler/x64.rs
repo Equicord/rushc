@@ -8,8 +8,10 @@ pub mod features;
 mod float;
 mod integer;
 mod memory;
+mod shuffle;
 mod table;
 pub mod unwind;
+mod vector;
 
 use super::object::{Reloc, RelocKind, SymbolId};
 use table::*;

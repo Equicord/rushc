@@ -176,18 +176,7 @@ impl Function {
             }
             regs.iter().try_for_each(|&reg| self.is(reg, first))
         };
-        let scalar = |lane: Lane, reg: Reg| {
-            let types = [
-                Type::I8,
-                Type::I16,
-                Type::I32,
-                Type::I64,
-                Type::F16,
-                Type::F32,
-                Type::F64,
-            ];
-            self.is(reg, types[lane as usize])
-        };
+        let scalar = |lane: Lane, reg: Reg| self.is(reg, lane.ty());
         match *inst {
             Inst::Copy { out, value } => self.all(&[value], ty(out)),
             Inst::Address { out, ref addr } => {
@@ -462,8 +451,22 @@ impl Function {
                 left,
                 right,
             } => {
-                self.binary(op, lane as u8 >= Lane::F16 as u8)?;
+                self.binary(op, !lane.is_int())?;
                 lanes(lane, &[out, left, right])
+            }
+            Inst::VectorShift {
+                op,
+                lane,
+                out,
+                value,
+                amount,
+            } => {
+                let shift = Binary::Shl as u8..=Binary::RotateRight as u8;
+                if !lane.is_int() || !shift.contains(&(op as u8)) {
+                    return Err(format!("{op:?} does not shift lanes of {lane:?}"));
+                }
+                self.all(&[amount], lane.ty())?;
+                lanes(lane, &[out, value])
             }
             Inst::VectorSaturating {
                 lane,

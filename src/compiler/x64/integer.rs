@@ -606,6 +606,7 @@ impl Emitter<'_> {
                 map: 2,
                 opcode: 0xf7,
                 wide: if size == 8 { Wide::Always } else { Wide::No },
+                evex: false,
             };
             self.s.asm.vex(shift, 16, to, Some(amount), from, 0);
             return self.settle(out, to);

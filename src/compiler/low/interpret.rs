@@ -660,6 +660,133 @@ impl<'a> Machine<'a> {
                 }
                 regs[out as usize] = one(done.is_none() as u64);
             }
+            Inst::Extract { lane, .. }
+            | Inst::Splat { lane, .. }
+            | Inst::Insert { lane, .. }
+            | Inst::VectorUnary { lane, .. }
+            | Inst::VectorBinary { lane, .. }
+            | Inst::VectorConvert { from: lane, .. }
+            | Inst::VectorMulAdd { lane, .. }
+            | Inst::VectorShift { lane, .. }
+            | Inst::VectorSaturating { lane, .. }
+            | Inst::VectorCompare { lane, .. }
+            | Inst::VectorSelect { lane, .. }
+            | Inst::Shuffle { lane, .. }
+            | Inst::Reduce { lane, .. }
+            | Inst::Bitmask { lane, .. } => {
+                let mut out = 0;
+                function.defs(inst, |r| out = r);
+                let t = lane.ty();
+                let width = lane.bytes() * 8;
+                let sign = 1 << (width - 1);
+                let read = |r: Reg, i: u32| {
+                    let bit = i * width;
+                    regs[r as usize][bit as usize / 64] >> (bit % 64) & mask(t)
+                };
+                let mut result = [0; 8];
+                let dest = match *inst {
+                    Inst::VectorConvert { to, .. } => to.ty(),
+                    _ => t,
+                };
+                for i in 0..ty(out).bytes() / dest.bytes() {
+                    let part = match *inst {
+                        Inst::VectorConvert { op, value, .. } => {
+                            convert(op, t, dest, read(value, i))
+                        }
+                        Inst::VectorMulAdd { a, b, c, .. } => {
+                            let [a, b, c] = [a, b, c].map(|r| float(read(r, i), t));
+                            if t == Type::F32 {
+                                (a as f32).mul_add(b as f32, c as f32).to_bits() as u64
+                            } else {
+                                a.mul_add(b, c).to_bits()
+                            }
+                        }
+                        Inst::Extract { vector, index, .. } => read(vector, index as u32),
+                        Inst::Splat { value, .. } => reg(value),
+                        Inst::Insert {
+                            vector,
+                            index,
+                            value,
+                            ..
+                        } => {
+                            if i == index as u32 {
+                                reg(value)
+                            } else {
+                                read(vector, i)
+                            }
+                        }
+                        Inst::VectorUnary { op, value, .. } => unary(op, t, read(value, i)),
+                        Inst::VectorBinary {
+                            op, left, right, ..
+                        } => binary(op, t, read(left, i), read(right, i)),
+                        Inst::VectorShift {
+                            op, value, amount, ..
+                        } => binary(op, t, read(value, i), get(amount)),
+                        Inst::VectorSaturating {
+                            op, left, right, ..
+                        } => {
+                            let (a, b) = (read(left, i), read(right, i));
+                            match (overflow(op, t, a, b), op) {
+                                ((v, false), _) => v,
+                                (_, Overflow::SubUnsigned) => 0,
+                                (_, Overflow::AddUnsigned | Overflow::MulUnsigned) => mask(t),
+                                (_, Overflow::MulSigned) if (a ^ b) & sign != 0 => sign,
+                                (_, Overflow::AddSigned | Overflow::SubSigned) if a & sign != 0 => {
+                                    sign
+                                }
+                                _ => sign - 1,
+                            }
+                        }
+                        Inst::VectorCompare {
+                            cond, left, right, ..
+                        } => {
+                            if compare(cond, t, read(left, i), read(right, i)) {
+                                mask(t)
+                            } else {
+                                0
+                            }
+                        }
+                        Inst::VectorSelect { mask, yes, no, .. } => {
+                            read(if read(mask, i) != 0 { yes } else { no }, i)
+                        }
+                        Inst::Shuffle {
+                            left,
+                            right,
+                            indices,
+                            ..
+                        } => {
+                            let index = function.bytes[(indices.start + i) as usize] as u32;
+                            let count = ty(left).bytes() / lane.bytes();
+                            read(if index < count { left } else { right }, index % count)
+                        }
+                        Inst::Bitmask { value, .. } => {
+                            result[0] = (0..ty(value).bytes() / lane.bytes())
+                                .fold(0, |bits, j| bits | (read(value, j) >> (width - 1)) << j);
+                            break;
+                        }
+                        Inst::Reduce { op, value, .. } => (1..ty(value).bytes() / lane.bytes())
+                            .fold(read(value, 0), |a, j| {
+                                let b = read(value, j);
+                                match op {
+                                    Reduce::Add => a.wrapping_add(b),
+                                    Reduce::Mul => a.wrapping_mul(b),
+                                    Reduce::Or => a | b,
+                                    Reduce::Xor => a ^ b,
+                                    Reduce::And => a & b,
+                                    Reduce::MinUnsigned => a.min(b),
+                                    Reduce::MaxUnsigned => a.max(b),
+                                    Reduce::MinSigned => signed(a, t).min(signed(b, t)) as u64,
+                                    Reduce::MaxSigned => signed(a, t).max(signed(b, t)) as u64,
+                                    _ => unreachable!(),
+                                }
+                            }),
+                        _ => unreachable!(),
+                    };
+                    let bit = dest.bytes() * 8 * i;
+                    result[bit as usize / 64] |= (part & mask(dest)) << (bit % 64);
+                }
+                regs[out as usize] = result;
+            }
             _ => panic!("{inst:?} cannot be interpreted"),
         }
         true
