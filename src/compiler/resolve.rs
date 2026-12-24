@@ -2274,6 +2274,7 @@ pub fn comma(tokens: &[Token], mut at: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::hir::{self, Target};
     use std::process::Command;
     use std::time::Instant;
 
@@ -2292,6 +2293,15 @@ mod tests {
         text.lines().map(String::from).collect()
     }
 
+    fn is_derived(session: &Session, data: &ItemData) -> bool {
+        let tokens = &session.buffers[data.buffer as usize];
+        data.item.attrs.iter().any(|attr| {
+            tokens[attr.tokens.start as usize..attr.tokens.end as usize]
+                .iter()
+                .any(|token| session.interner.text(token.symbol) == "automatically_derived")
+        })
+    }
+
     fn listing(session: &Session, krate: CrateId) -> HashMap<String, usize> {
         let mut found = HashMap::new();
         for data in &session.items {
@@ -2306,12 +2316,7 @@ mod tests {
             {
                 continue;
             }
-            let tokens = &session.buffers[data.buffer as usize];
-            if data.item.attrs.iter().any(|attr| {
-                tokens[attr.tokens.start as usize..attr.tokens.end as usize]
-                    .iter()
-                    .any(|token| session.interner.text(token.symbol) == "automatically_derived")
-            }) {
+            if is_derived(session, data) {
                 continue;
             }
             let kind = match &data.item.kind {
@@ -2339,6 +2344,123 @@ mod tests {
                 .or_default() += 1;
         }
         found
+    }
+
+    fn res_text(session: &Session, res: Res) -> String {
+        let text = |symbol| session.interner.text(symbol);
+        let (mut module, mut path) = match res {
+            Res::Primitive(name) => return format!("prim {}", text(name)),
+            Res::Module(module) => (Some(module), Vec::new()),
+            Res::Macro(id) => return format!("macro {}", session.macro_name(id)),
+            Res::Item(id) | Res::Ctor(id) | Res::Variant(id, _) => {
+                let mut path = Vec::new();
+                if let Res::Variant(_, index) = res
+                    && let ItemKind::Enum(_, variants) = &session.items[id as usize].item.kind
+                {
+                    path.push(text(variants[index as usize].name.text));
+                }
+                let data = &session.items[id as usize];
+                path.push(text(data.item.name.text));
+                if let Some(parent) = data.parent
+                    && let ItemKind::Trait(_) = session.items[parent as usize].item.kind
+                {
+                    path.push(text(session.items[parent as usize].item.name.text));
+                }
+                (Some(data.module), path)
+            }
+        };
+        while let Some(id) = module {
+            let data = &session.modules[id as usize];
+            if !data.is_block {
+                path.push(text(data.name));
+            }
+            module = data.parent;
+        }
+        path.reverse();
+        path.join("::")
+    }
+
+    fn list_paths(
+        session: &Session,
+        tree: &hir::Tree,
+        generics: &hir::Generics,
+        more: &[&hir::Path],
+    ) -> String {
+        use crate::compiler::hir::*;
+        fn bounds<'a>(list: &'a [Bound], found: &mut Vec<&'a Path>) {
+            for bound in list {
+                if let Bound::Trait(bound) = bound {
+                    path(&bound.path, found);
+                }
+            }
+        }
+        fn args<'a>(list: &'a Option<Box<Args>>, found: &mut Vec<&'a Path>) {
+            for constraint in list.iter().flat_map(|args| &args.constraints) {
+                if let ConstraintKind::Bounds(list) = &constraint.kind {
+                    bounds(list, found);
+                }
+                args(&constraint.args, found);
+            }
+        }
+        fn path<'a>(path: &'a Path, found: &mut Vec<&'a Path>) {
+            found.push(path);
+            for segment in &path.segments {
+                args(&segment.args, found);
+            }
+        }
+        let mut found = Vec::new();
+        more.iter().for_each(|more| path(more, &mut found));
+        for clause in &generics.clauses {
+            if let Clause::Type { bounds: list, .. } = clause {
+                bounds(list, &mut found);
+            }
+        }
+        for ty in &tree.types {
+            match &ty.kind {
+                TypeKind::Path(one) => path(one, &mut found),
+                TypeKind::Opaque(list) | TypeKind::Dyn(list, _) => bounds(list, &mut found),
+                _ => {}
+            }
+        }
+        for pat in &tree.pats {
+            if let PatKind::Path(one) | PatKind::TupleStruct(one, ..) | PatKind::Struct(one, ..) =
+                &pat.kind
+            {
+                path(one, &mut found);
+            }
+        }
+        for expr in &tree.exprs {
+            match &expr.kind {
+                ExprKind::Path(one) | ExprKind::Struct(one, ..) => path(one, &mut found),
+                ExprKind::Method(_, segment, _) => args(&segment.args, &mut found),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for path in found {
+            let name = path.segments.first().map(|segment| segment.name);
+            let text = match path.target {
+                Target::Def(res) => res_text(session, res),
+                Target::SelfType(_) | Target::SelfCtor(_) => "Self".into(),
+                Target::Param(_) if name == Some(word::SELF_TYPE) => "Self".into(),
+                Target::Param(_) => format!("param {}", session.interner.text(name.unwrap())),
+                Target::Local(local) => {
+                    match session.position(tree.locals[local as usize].span.at) {
+                        Some((_, line, column)) => format!("local {column}:{line}"),
+                        None => "local".into(),
+                    }
+                }
+                Target::Qualified => continue,
+                Target::Error => "error".into(),
+            };
+            match session.position(path.span.at) {
+                Some((file, line, column)) => {
+                    out += &format!("{}:{line}:{column}\t{text}\n", file.display())
+                }
+                None => out += &format!("unknown\t{text}\n"),
+            }
+        }
+        out
     }
 
     fn compare(
@@ -2461,6 +2583,7 @@ mod tests {
                 (!library || text.contains("build_script"), call.clone())
             });
             let start = Instant::now();
+            let mut names = Vec::new();
             let (mut clean, mut lost, mut total, mut wrong) = (0, 0, 0, 0);
             for call in &calls {
                 let text = std::fs::read_to_string(call).unwrap();
@@ -2508,6 +2631,7 @@ mod tests {
                     .find_map(|value| value.strip_prefix("extra-filename="))
                     .unwrap_or_default();
                 built.insert(format!("{}{suffix}", options.name), krate);
+                names.push((krate, call.file_name().unwrap().to_owned()));
                 if ["core", "alloc", "std", "proc_macro"].contains(&options.name.as_str()) {
                     built.insert(options.name.clone(), krate);
                 }
@@ -2541,13 +2665,50 @@ mod tests {
             println!("{total} items from rustc, {wrong} differences");
             let start = Instant::now();
             let (mut index, mut bodies, mut exprs) = (0, 0, 0);
+            let folder = std::env::var_os("RUSHC_PATHS").map(PathBuf::from);
+            let mut lists: HashMap<CrateId, String> = HashMap::new();
             while index < session.items.len() {
-                session.signature(index as ItemId);
+                let signature = session.signature(index as ItemId);
+                let data = &session.items[index];
+                let krate = session.modules[data.module as usize].krate;
+                let parent = data.parent.map(|parent| &session.items[parent as usize]);
+                let listed = folder.is_some()
+                    && ![Some(data), parent]
+                        .into_iter()
+                        .flatten()
+                        .any(|data| is_derived(&session, data));
+                if listed {
+                    let mut more = Vec::new();
+                    match &signature.kind {
+                        hir::SignatureKind::Impl(Some(path), _) => more.push(path),
+                        hir::SignatureKind::Trait(bounds)
+                        | hir::SignatureKind::Alias(bounds, _) => {
+                            for bound in bounds {
+                                if let hir::Bound::Trait(bound) = bound {
+                                    more.push(&bound.path);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let text = list_paths(&session, &signature.tree, &signature.generics, &more);
+                    *lists.entry(krate).or_default() += &text;
+                }
                 if let Some(body) = session.body(index as ItemId) {
                     bodies += 1;
                     exprs += body.tree.exprs.len();
+                    if listed {
+                        let text = list_paths(&session, &body.tree, &Default::default(), &[]);
+                        *lists.entry(krate).or_default() += &text;
+                    }
                 }
                 index += 1;
+            }
+            if let Some(folder) = &folder {
+                for (krate, name) in &names {
+                    let text = lists.remove(krate).unwrap_or_default();
+                    std::fs::write(folder.join(name), text).unwrap();
+                }
             }
             for index in 0..session.assemblies.len() {
                 session.assembly(index);
