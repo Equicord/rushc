@@ -2351,7 +2351,7 @@ impl<'a> Parser<'a> {
 
         let mut sections = Vec::with_capacity(self.parts.len());
         let mut places = Vec::with_capacity(self.parts.len());
-        for part in self.parts {
+        for mut part in self.parts {
             let lines = part.lines;
             let code = part.code.finish().map_err(|error| {
                 let line = lines.partition_point(|&(at, _)| at <= error.at);

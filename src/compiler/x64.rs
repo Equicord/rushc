@@ -1,3 +1,10 @@
+pub mod call;
+pub mod emit;
+mod encode;
+pub mod features;
+mod float;
+mod integer;
+mod memory;
 mod table;
 
 use super::object::{Reloc, RelocKind, SymbolId};
@@ -1157,7 +1164,7 @@ impl Assembler {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Code, Error> {
+    pub fn finish(&mut self) -> Result<Code, Error> {
         let mut shifts = vec![0u32; self.patches.len() + 1];
         let mut first = true;
         loop {
@@ -1346,8 +1353,11 @@ impl Assembler {
         if relocs.len() != before {
             relocs.sort_by_key(|reloc| reloc.at);
         }
+        self.labels.clear();
+        self.patches.clear();
+        self.fixups.clear();
         Ok(Code {
-            bytes: self.bytes,
+            bytes: std::mem::take(&mut self.bytes),
             relocs,
             labels,
         })
