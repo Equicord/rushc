@@ -727,6 +727,12 @@ fn main() -> i32 {{
                 -1
             }
         }
+        pub fn rotate(input: &[u64; 4]) -> [u64; 4] {
+            [input[1], input[2], input[3], input[0]]
+        }
+        pub fn forward(f: fn(&[u64; 4]) -> [u64; 4], input: &[u64; 4]) -> [u64; 4] {
+            f(input)
+        }
         pub fn windows(bytes: &[u8]) -> (usize, usize) {
             let mut total = 0;
             let mut count = 0;
@@ -807,6 +813,11 @@ fn main() -> i32 {{
             assert!(!cfg!(debug_assertions));
             assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
+            let mut words = std::hint::black_box([1u64, 2, 3, 4]);
+            words = numbers::forward(numbers::rotate, &words);
+            assert_eq!(words, [2, 3, 4, 1]);
+            let next = Box::new(numbers::rotate(&words));
+            assert_eq!(*next, [3, 4, 1, 2]);
             let max = std::hint::black_box(u64::MAX);
             assert_eq!(max.overflowing_add(1), (0, true));
             assert_eq!(max.overflowing_sub(1), (u64::MAX - 1, false));

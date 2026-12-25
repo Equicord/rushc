@@ -1679,7 +1679,28 @@ impl Lower<'_, '_, '_> {
                 && i <= body.args as usize
                 && !(i == 1
                     && matches!(body.source, Source::Closure(id) if !self.module.captures(id)));
-            let home = if erased(ty) && !borrowed[i] {
+            let home = if i == 0
+                && self.function.signatures[0]
+                    .params
+                    .first()
+                    .is_some_and(|p| p.pass == Pass::ResultAddress)
+            {
+                let reg = self.reg(Type::I64);
+                self.function.params.push(reg);
+                if self.release
+                    && convention == Convention::Rust
+                    && !borrowed[i]
+                    && self.layout(ty)?.size > 16
+                {
+                    Home::Mem(Addr {
+                        base: Base::Reg(reg),
+                        index: None,
+                        offset: 0,
+                    })
+                } else {
+                    self.storage(ty)?
+                }
+            } else if erased(ty) && !borrowed[i] {
                 Home::Empty
             } else if let Some(machine) = scalar
                 && !borrowed[i]
@@ -1688,15 +1709,7 @@ impl Lower<'_, '_, '_> {
             } else {
                 self.storage(ty)?
             };
-            if i == 0
-                && self.function.signatures[0]
-                    .params
-                    .first()
-                    .is_some_and(|p| p.pass == Pass::ResultAddress)
-            {
-                let reg = self.reg(Type::I64);
-                self.function.params.push(reg);
-            } else if param
+            if param
                 && !erased(ty)
                 && (convention == Convention::Rust && self.module.wide(ty)
                     || self.module.integer_pair(ty, convention))
@@ -3845,17 +3858,19 @@ ret"
                     let Home::Mem(from) = home else {
                         return Err("missing return storage".into());
                     };
-                    let size = self.layout(ty)?.size as u32;
-                    self.function.insts.push(Inst::CopyMemory {
-                        to: Addr {
-                            base: Base::Reg(self.function.params[0]),
-                            index: None,
-                            offset: 0,
-                        },
-                        from,
-                        size,
-                        align: 1,
-                    });
+                    if matches!(from.base, Base::Slot(_)) {
+                        let size = self.layout(ty)?.size as u32;
+                        self.function.insts.push(Inst::CopyMemory {
+                            to: Addr {
+                                base: Base::Reg(self.function.params[0]),
+                                index: None,
+                                offset: 0,
+                            },
+                            from,
+                            size,
+                            align: 1,
+                        });
+                    }
                 }
                 let results = if self.function.signatures[0].results.is_empty() {
                     List::default()
@@ -5737,12 +5752,34 @@ ret"
                     }
                 };
                 let mut values = Vec::new();
+                let mut copy_result = None;
                 if sig
                     .params
                     .first()
                     .is_some_and(|p| p.pass == Pass::ResultAddress)
                 {
-                    values.push(self.address(&call.dest)?);
+                    if self.release
+                        && sig.convention == Convention::Rust
+                        && !call.dest.parts.is_empty()
+                    {
+                        let (Home::Mem(to), ty) = self.place(&call.dest)? else {
+                            return Err("missing call result storage".into());
+                        };
+                        let Home::Mem(from) = self.storage(ty)? else {
+                            unreachable!()
+                        };
+                        let out = self.reg(Type::I64);
+                        self.function.insts.push(Inst::Address { out, addr: from });
+                        values.push(Value::Reg(out));
+                        copy_result = Some(Inst::CopyMemory {
+                            to,
+                            from,
+                            size: self.layout(ty)?.size as u32,
+                            align: 1,
+                        });
+                    } else {
+                        values.push(self.address(&call.dest)?);
+                    }
                 }
                 values.extend(receiver);
                 let args = unpacked
@@ -5835,7 +5872,9 @@ ret"
                     results,
                     unwind: None,
                 });
-                if let (Some(lo), Some(hi)) = (result, second) {
+                if let Some(copy) = copy_result {
+                    self.function.insts.push(copy);
+                } else if let (Some(lo), Some(hi)) = (result, second) {
                     let (dest, ty) = self.place(&call.dest)?;
                     let (a, b, offset) = self
                         .module
