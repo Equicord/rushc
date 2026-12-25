@@ -149,7 +149,7 @@ pub fn compile(
     let kept = signature
         .params
         .iter()
-        .position(|it| it.pass == Pass::ResultAddress && signature.convention != Convention::Rust)
+        .position(|it| it.pass == Pass::ResultAddress)
         .map(|at| function.params[at]);
     let mut emitter = Emitter {
         function,
