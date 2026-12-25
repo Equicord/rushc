@@ -7,6 +7,7 @@ pub struct Leaf {
     result: Option<Value>,
     second: Option<Value>,
     stores: Vec<(i32, Type, Value)>,
+    store_if: Option<(Reg, bool)>,
 }
 
 impl Value {
@@ -87,8 +88,8 @@ impl Function {
             .params
             .first()
             .is_some_and(|p| p.pass == Pass::ResultAddress);
-        if self.insts.len() > 32
-            || self.blocks.len() > 12
+        if self.insts.len() > 48
+            || self.blocks.len() > 32
             || self.regs.len() > 64
             || self.features.0 != 0
             || sig.convention != Convention::Rust
@@ -106,6 +107,7 @@ impl Function {
         }
         let mut ops = Vec::new();
         let mut stores = Vec::new();
+        let mut store_if = None;
         let mut at = 0;
         let mut branch = None;
         let mut first = None;
@@ -128,15 +130,22 @@ impl Function {
                     mut value,
                     volatile: false,
                 } = op
-                    && indirect
+                    && (indirect || branch.is_some() && !self.params.is_empty())
                     && regs[r as usize] == Some(0)
                     && stores.len() < 2
                 {
+                    let guard = branch
+                        .as_ref()
+                        .map(|&(test, _, _, _)| (test, first.is_none()));
+                    if !stores.is_empty() && store_if != guard {
+                        return None;
+                    }
+                    store_if = guard;
                     value.remap(&regs)?;
                     stores.push((offset, ty, value));
                     continue;
                 }
-                if !stores.is_empty() {
+                if indirect && !stores.is_empty() {
                     return None;
                 }
                 if branch.is_some()
@@ -237,6 +246,7 @@ impl Function {
                         result,
                         second,
                         stores,
+                        store_if,
                     });
                 }
                 _ => return None,
@@ -274,9 +284,9 @@ impl Function {
         let original = std::mem::take(&mut self.insts);
         self.insts.reserve(original.len());
         let mut regs = Vec::new();
-        for block in &mut self.blocks {
-            let start = self.insts.len() as u32;
-            for inst in &original[block.range()] {
+        for mut id in 0..self.blocks.len() {
+            let mut start = self.insts.len() as u32;
+            for inst in &original[self.blocks[id].range()] {
                 let Some((f, args, out, other)) = callee(inst) else {
                     self.insts.push(*inst);
                     continue;
@@ -301,20 +311,41 @@ impl Function {
                     self.regs.push(ty);
                     self.insts.push(op);
                 }
+                let before = self.insts.len() as u32;
+                for &(offset, ty, mut value) in &f.stores {
+                    value.remap(&regs).unwrap();
+                    self.insts.push(Inst::Store {
+                        addr: Addr {
+                            base: Base::Reg(regs[0].unwrap()),
+                            index: None,
+                            offset,
+                        },
+                        ty,
+                        value,
+                        volatile: false,
+                    });
+                }
+                if let Some((test, on_true)) = f.store_if {
+                    let write = self.blocks.len() as BlockId;
+                    let resume = write + 1;
+                    let block = &mut self.blocks[id];
+                    block.insts = start..before;
+                    let tail = block.clone();
+                    block.terminator = Terminator::Test {
+                        value: regs[test as usize].unwrap(),
+                        yes: if on_true { write } else { resume },
+                        no: if on_true { resume } else { write },
+                    };
+                    start = self.insts.len() as u32;
+                    self.blocks.push(Block {
+                        insts: before..start,
+                        terminator: Terminator::Jump(resume),
+                        ..tail.clone()
+                    });
+                    self.blocks.push(tail);
+                    id = resume as usize;
+                }
                 let Some((mut value, out)) = f.result.zip(out) else {
-                    for &(offset, ty, mut value) in &f.stores {
-                        value.remap(&regs).unwrap();
-                        self.insts.push(Inst::Store {
-                            addr: Addr {
-                                base: Base::Reg(regs[0].unwrap()),
-                                index: None,
-                                offset,
-                            },
-                            ty,
-                            value,
-                            volatile: false,
-                        });
-                    }
                     continue;
                 };
                 value.remap(&regs).unwrap();
@@ -338,7 +369,7 @@ impl Function {
                 }
                 self.insts.push(Inst::Copy { out, value });
             }
-            block.insts = start..self.insts.len() as u32;
+            self.blocks[id].insts = start..self.insts.len() as u32;
         }
     }
 

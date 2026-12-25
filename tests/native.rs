@@ -718,6 +718,15 @@ fn main() -> i32 {{
         }
         pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
         pub fn flip(a: i32, b: i32) -> (i32, i32) { (b, a) }
+        pub fn take_if(value: &mut i32, take: bool) -> i32 {
+            let old = *value;
+            if take {
+                *value = 0;
+                old
+            } else {
+                -1
+            }
+        }
         pub fn windows(bytes: &[u8]) -> (usize, usize) {
             let mut total = 0;
             let mut count = 0;
@@ -802,6 +811,16 @@ fn main() -> i32 {{
             assert_eq!(numbers::windows(&bytes[..2]), (0, 0));
             assert_eq!(numbers::windows(&bytes[..3]), (1, 8));
             assert_eq!(numbers::windows(&bytes), (3, 39));
+            let mut value = std::hint::black_box(17);
+            assert_eq!(numbers::take_if(&mut value, false), -1);
+            assert_eq!(numbers::take_if(&mut value, true), 17);
+            assert_eq!(value, 0);
+            let mut iter = bytes.iter();
+            for expected in [2, 4, 6, 8, 10] {
+                assert_eq!(iter.next(), Some(&expected));
+            }
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use core::arch::x86_64::*;
