@@ -5150,6 +5150,9 @@ ret"
                                         };
                                         Some(Rvalue::Binary(op, a.clone(), b.clone()))
                                     }
+                                    ("ptr_mask", [ptr, mask]) => {
+                                        Some(Rvalue::Binary(Op::And, ptr.clone(), mask.clone()))
+                                    }
                                     ("ptr_metadata", [ptr]) => {
                                         if !result.is_unit() {
                                             let [_, meta] = self.pair(ptr)?;

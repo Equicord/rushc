@@ -160,6 +160,8 @@ fn main() {
     }
     assert!(Byte::Low as usize == 1 && Byte::High as usize == 255);
     let p = Point { x: Local::new(), y: 1 };
+    let ptr = &p.x as *const i32;
+    assert!(ptr.cast::<u8>().wrapping_add(3).mask(!3) == ptr.cast::<u8>());
     assert!(total(&p) == 12);
     assert!(upcast(&p) == 16);
     assert!(NUMBERS[0].value() == 31 && NUMBERS[1].value() == 17);
