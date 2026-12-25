@@ -1033,6 +1033,8 @@ pub fn generate(
     let timing = std::env::var_os("RUSHC_TIMINGS").is_some();
     let mut frontend = std::time::Duration::ZERO;
     let mut lowering = std::time::Duration::ZERO;
+    let mut leaves = Map::default();
+    let mut callers = Vec::new();
     while let Some((source, args)) = module.pending.pop() {
         let result = (|| -> Result<()> {
             let symbol = module.symbols[&(source, args)];
@@ -1342,7 +1344,26 @@ pub fn generate(
                             || matches!(source, Source::Closure(_))
                     })
             });
-            backend.submit(&mut module.unit, symbol, function, name, defer)?;
+            if release {
+                if let Source::Item(item) = source
+                    && module.program.solver.types.crate_of(item) != module.program.krate
+                    && function.can_inline()
+                    && !module
+                        .program
+                        .solver
+                        .types
+                        .attribute_words(item, "inline")
+                        .iter()
+                        .any(|word| {
+                            module.program.solver.types.session.interner.text(*word) == "never"
+                        })
+                {
+                    leaves.insert(symbol, function.clone());
+                }
+                callers.push((pending, symbol, function, name, defer));
+            } else {
+                backend.submit(&mut module.unit, symbol, function, name, defer)?;
+            }
             compiled_count += 1;
             Ok(())
         })();
@@ -1352,6 +1373,11 @@ pub fn generate(
             }
             module.program.solver.types.session.problems.clear();
             failures.push(error);
+        }
+        while callers.last().is_some_and(|c| c.0 == module.pending.len()) {
+            let (_, symbol, mut function, name, defer) = callers.pop().unwrap();
+            function.inline_leaves(&leaves);
+            backend.submit(&mut module.unit, symbol, function, name, defer)?;
         }
     }
     let mut deferred = backend.finish(&mut module.unit, true)?;
@@ -1460,6 +1486,7 @@ impl<'a, 's> Module<'a, 's> {
         diagnostics(self.program.solver.types.session)?;
         function.check().map_err(|e| format!("{name}: {e}"))?;
         if release {
+            function.promote_slots();
             function.fold_constants();
         }
         Ok(function)

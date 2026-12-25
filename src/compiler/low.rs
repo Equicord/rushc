@@ -3,6 +3,7 @@ mod check;
 pub mod harness;
 #[cfg(test)]
 mod interpret;
+mod optimize;
 mod print;
 #[cfg(test)]
 pub mod random;

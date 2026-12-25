@@ -91,7 +91,7 @@ fn mounted(path: &Path) -> String {
 }
 
 #[test]
-fn constant_folding_preserves_results() {
+fn release_optimizations_preserve_results() {
     let options = Options {
         os: Os::Linux,
         size: 40,
@@ -100,7 +100,8 @@ fn constant_folding_preserves_results() {
         unwinding: false,
         merge: true,
     };
-    let mut changed = false;
+    let mut promoted = false;
+    let mut folded_constants = false;
     for seed in 1..=128 {
         let mut random = Random(seed);
         let mut program = program(&mut random, options);
@@ -110,16 +111,19 @@ fn constant_folding_preserves_results() {
         let expected = original.call(0, &args);
         let memory = original.memory;
         for function in &mut program.functions {
+            let regs = function.regs.len();
+            function.promote_slots();
+            promoted |= function.regs.len() != regs;
             let insts = function.insts.clone();
             function.fold_constants();
             function.check().unwrap();
-            changed |= function.insts != insts;
+            folded_constants |= function.insts != insts;
         }
         let mut folded = Machine::new(&program, &blob);
         assert_eq!(folded.call(0, &args), expected, "seed {seed}");
         assert_eq!(folded.memory, memory, "seed {seed}");
     }
-    assert!(changed);
+    assert!(promoted && folded_constants);
 }
 
 pub fn compare(name: &str, target: &Target, options: Options, count: u64, compile: Compile) {

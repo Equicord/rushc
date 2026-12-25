@@ -774,7 +774,9 @@ fn main() -> i32 {{
             assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
             assert_eq!(std::env::args_os().nth(1).unwrap(), "two words");
-            19
+            let mut pair = (std::hint::black_box(8usize), 9usize);
+            std::mem::swap(&mut pair.0, &mut pair.1);
+            numbers::sum(pair.0 as i32, pair.1 as i32)
         }"#,
     )
     .unwrap();
@@ -782,14 +784,9 @@ fn main() -> i32 {{
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && !log.contains("Fresh"), "{log}");
     let bin = format!("test-app{}", std::env::consts::EXE_SUFFIX);
-    assert_eq!(
-        Command::new(target.join("release").join(&bin))
-            .arg("two words")
-            .status()
-            .unwrap()
-            .code(),
-        Some(19)
-    );
+    let mut release = Command::new(target.join("release").join(&bin));
+    release.arg("two words");
+    assert_eq!(release.status().unwrap().code(), Some(19));
     assert_eq!(
         Command::new(target.join(bin)).status().unwrap().code(),
         Some(7)
@@ -800,6 +797,18 @@ fn main() -> i32 {{
         output.status.success() && log.contains("Fresh test-app"),
         "{log}"
     );
+    fs::write(
+        dir.join("math/src/lib.rs"),
+        "pub fn sum(a: i32, b: i32) -> i32 { a - b + 2 }",
+    )
+    .unwrap();
+    let output = compile.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(release.status().unwrap().code(), Some(3));
     fs::remove_dir_all(dir).unwrap();
 }
 
