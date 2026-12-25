@@ -808,6 +808,9 @@ fn main() -> i32 {{
                 let a = std::hint::black_box([0x80u8, 1, 0, 0xff, 0, 0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0xff]);
                 let x = _mm_loadu_si128(a.as_ptr().cast());
                 let y = _mm_cmpeq_epi8(x, _mm_set1_epi8(1));
+                let zero = _mm_set1_epi8(0);
+                assert_eq!(_mm_movemask_epi8(_mm_cmpgt_epi8(x, zero)), 0x102);
+                assert_eq!(_mm_movemask_epi8(_mm_cmplt_epi8(x, zero)), 0x8209);
                 assert_eq!(_mm_movemask_epi8(numbers::equal_bytes(x, _mm_set1_epi8(1))), 0x102);
                 assert_eq!(_mm_movemask_epi8(x), 0x8209);
                 assert_eq!(_mm_movemask_epi8(_mm_or_si128(x, y)), 0x830b);
@@ -820,6 +823,9 @@ fn main() -> i32 {{
                     bytes[31] = 0x80;
                     let x = _mm256_loadu_si256(bytes.as_ptr().cast());
                     let y = _mm256_cmpeq_epi8(x, _mm256_set1_epi8(1));
+                    let zero = _mm256_set1_epi8(0);
+                    assert_eq!(_mm256_movemask_epi8(_mm256_cmpgt_epi8(x, zero)), 0x10000);
+                    assert_eq!(_mm256_movemask_epi8(_mm256_cmpgt_epi8(zero, x)) as u32, 0x80000002);
                     assert_eq!(_mm256_movemask_epi8(numbers::merge_bytes(y, x)) as u32, 0x80010002);
                     assert_eq!(_mm256_movemask_epi8(x) as u32, 0x80000002);
                     assert_eq!(_mm256_movemask_epi8(_mm256_or_si256(x, y)) as u32, 0x80010002);

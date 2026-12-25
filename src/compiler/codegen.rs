@@ -4319,6 +4319,8 @@ ret"
                                     op,
                                     "movemask_epi8"
                                         | "cmpeq_epi8"
+                                        | "cmpgt_epi8"
+                                        | "cmplt_epi8"
                                         | "set1_epi8"
                                         | "load_si128"
                                         | "loadu_si128"
@@ -4374,9 +4376,13 @@ ret"
                                         for i in 0..count {
                                             let (left, right) = (a[i], b[i]);
                                             let out = self.reg(Type::V128);
-                                            self.function.insts.push(if op == "cmpeq_epi8" {
+                                            self.function.insts.push(if op.starts_with("cmp") {
                                                 Inst::VectorCompare {
-                                                    cond: Cond::Eq,
+                                                    cond: match op {
+                                                        "cmpgt_epi8" => Cond::GtSigned,
+                                                        "cmplt_epi8" => Cond::LtSigned,
+                                                        _ => Cond::Eq,
+                                                    },
                                                     lane,
                                                     out,
                                                     left,
