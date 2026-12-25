@@ -428,26 +428,14 @@ pub fn derive(
                             writer.quoted(shape.name);
                             writer.text(")")?;
                         } else {
-                            if count > 5 {
-                                if shape.named {
-                                    writer.text("let names: &'static _ = &[")?;
-                                    for (field, _) in &shape.fields {
-                                        writer.quoted(*field);
-                                        writer.text(",")?;
-                                    }
-                                    writer.text("];")?;
-                                }
-                                writer
-                                    .text("let values: &[&dyn __derive_crate::fmt::Debug] = &[")?;
-                            } else {
-                                writer.text(&format!(
-                                    "__derive_crate::fmt::Formatter::debug_{style}_field{count}_finish(f,"
-                                ))?;
-                                writer.quoted(shape.name);
-                                writer.text(",")?;
-                            }
+                            writer.text(&format!(
+                                "__derive_crate::fmt::Formatter::debug_{style}(f,"
+                            ))?;
+                            writer.quoted(shape.name);
+                            writer.text(")")?;
                             for index in 0..count {
-                                if shape.named && count <= 5 {
+                                writer.text(".field(")?;
+                                if shape.named {
                                     writer.quoted(shape.fields[index].0);
                                     writer.text(",")?;
                                 }
@@ -457,20 +445,9 @@ pub fn derive(
                                 writer.field(
                                     shape, index, "self", "__self_", is_struct, packed, true,
                                 )?;
-                                writer.text(",")?;
+                                writer.text(")")?;
                             }
-                            if count > 5 {
-                                writer.text(&format!(
-                                    "]; __derive_crate::fmt::Formatter::debug_{style}_fields_finish(f,"
-                                ))?;
-                                writer.quoted(shape.name);
-                                writer.text(if shape.named {
-                                    ", names, values"
-                                } else {
-                                    ", values"
-                                })?;
-                            }
-                            writer.text(")")?;
+                            writer.text(".finish()")?;
                         }
                         if !is_struct {
                             writer.text("}")?;

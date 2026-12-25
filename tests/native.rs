@@ -560,7 +560,14 @@ pub extern "C" fn api(a: i32, b: i32) -> i32 { numbers::sum(a, b) }
     fs::write(
         dir.join("build.rs"),
         r#"
+#[repr(C)]
+#[derive(Debug)]
+struct Fields { x: u32, y: u32 }
+#[derive(Debug)]
+struct Row(u8, u8, u8, u8, u8, u8);
 fn main() {
+    assert_eq!(format!("{:?}", Fields { x: 3, y: 4 }), "Fields { x: 3, y: 4 }");
+    assert_eq!(format!("{:?}", Row(1, 2, 3, 4, 5, 6)), "Row(1, 2, 3, 4, 5, 6)");
     let out = std::env::var("OUT_DIR").unwrap();
     let file = std::path::Path::new(&out).join("value.rs");
     std::fs::write(&file, "42").unwrap();
