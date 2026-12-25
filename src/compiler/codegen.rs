@@ -448,15 +448,41 @@ impl Module<'_, '_> {
             }
             ConstValue::Function(item, args) => self.symbol(*item, *args)?,
             ConstValue::Closure(id, args) => self.local(Source::Closure(*id), *args),
-            ConstValue::Static(item) => self.symbol(*item, Args::empty())?,
-            ConstValue::Ref(inner) => {
+            ConstValue::Static(_) | ConstValue::Ref(_) => {
+                let (target, inner) = match *val {
+                    ConstValue::Static(item) => (
+                        self.symbol(item, Args::empty())?,
+                        self.program.solver.types.type_of(item),
+                    ),
+                    ConstValue::Ref(value) => {
+                        let ConstKind::Value(inner, _) = *value.kind() else {
+                            return Err("unevaluated reference".into());
+                        };
+                        (self.constant(value)?, inner)
+                    }
+                    _ => unreachable!(),
+                };
                 if size == 16 {
-                    let ConstKind::Value(_, ConstValue::Tree(_, fields)) = inner.kind() else {
+                    if let TyKind::Ref(_, object, _) | TyKind::Ptr(object, _) = *ty.kind()
+                        && matches!(object.kind(), TyKind::Dyn(..))
+                    {
+                        refs.push(low::Reference {
+                            at: (base + 8) as u32,
+                            kind: object::RelocKind::Absolute64,
+                            to: low::Referent::Symbol(self.vtable(inner, object)?),
+                            addend: 0,
+                        });
+                    } else if let TyKind::Array(_, count) = *inner.kind() {
+                        let len = self
+                            .program
+                            .bits(count)
+                            .map_err(|e| format!("array length: {e:?}"))?;
+                        data[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+                    } else {
                         return Err("unsupported constant metadata".into());
-                    };
-                    data[8..16].copy_from_slice(&(fields.len() as u64).to_le_bytes());
+                    }
                 }
-                self.constant(*inner)?
+                target
             }
         };
         if size < 8 {
@@ -923,6 +949,14 @@ pub fn generate(
     }
     for item in 0..count {
         let types = &module.program.solver.types;
+        if matches!(types.kind(item), ItemKind::Static { value: Some(_), .. })
+            && module.program.solver.is_visible(item)
+            && types.has_attribute(item, "used")
+            && types.has_attribute(item, "link_section")
+        {
+            module.symbol(item, Args::empty())?;
+            continue;
+        }
         if types.crate_of(item) != module.program.krate {
             continue;
         }
@@ -1163,18 +1197,19 @@ pub fn generate(
                         module
                             .encode(value, &mut bytes, &mut refs, 0)
                             .map_err(|e| format!("{name}: {e}"))?;
-                        module.unit.data(
+                        let types = &module.program.solver.types;
+                        let section = types
+                            .attribute_words(item, "link_section")
+                            .last()
+                            .and_then(|word| unquote(types.session.interner.text(*word)));
+                        let kind = if types.has_attribute(item, "thread_local") {
+                            SectionKind::ThreadData
+                        } else {
+                            SectionKind::Data
+                        };
+                        module.unit.data_in(
                             symbol,
-                            if module
-                                .program
-                                .solver
-                                .types
-                                .has_attribute(item, "thread_local")
-                            {
-                                SectionKind::ThreadData
-                            } else {
-                                SectionKind::Data
-                            },
+                            (kind, section.as_deref()),
                             layout.align as u32,
                             bytes,
                             &refs,

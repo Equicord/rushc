@@ -202,6 +202,18 @@ impl Unit {
         references: &[Reference],
         group: Option<Group>,
     ) {
+        self.data_in(symbol, (kind, None), align, bytes, references, group);
+    }
+
+    pub fn data_in(
+        &mut self,
+        symbol: SymbolId,
+        (kind, name): (SectionKind, Option<&str>),
+        align: u32,
+        bytes: Vec<u8>,
+        references: &[Reference],
+        group: Option<Group>,
+    ) {
         let relocs = self.relocs(references, |_| symbol);
         let contents = Contents {
             kind,
@@ -209,7 +221,7 @@ impl Unit {
             data: bytes,
             relocs,
         };
-        self.place(Some(symbol), None, contents, group);
+        self.place(Some(symbol), name, contents, group);
     }
 
     pub fn finish(self) -> Object {
@@ -397,7 +409,7 @@ impl Unit {
     fn place(
         &mut self,
         symbol: Option<SymbolId>,
-        name: Option<&'static str>,
+        name: Option<&str>,
         contents: Contents,
         group: Option<Group>,
     ) -> (SectionId, u64) {
@@ -408,6 +420,7 @@ impl Unit {
             relocs,
         } = contents;
         let os = self.object.os;
+        let named = name.is_some();
         let name = name.unwrap_or(match (os, kind) {
             (Os::Windows, SectionKind::Code) => ".text",
             (Os::Windows, SectionKind::ReadOnly | SectionKind::ReadOnlyWithRelocs) => ".rdata",
@@ -444,7 +457,7 @@ impl Unit {
                     group => group,
                 };
                 let name = match symbol {
-                    Some(symbol) if os == Os::Linux && !one => {
+                    Some(symbol) if os == Os::Linux && !one && !named => {
                         format!("{name}.{}", self.object.symbols[symbol as usize].name)
                     }
                     _ => name.to_string(),

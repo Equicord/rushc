@@ -58,6 +58,10 @@ trait Add { fn add(&self, n: i32) -> i32; }
 trait Number: Add { fn value(&self) -> i32; }
 impl Add for Point { fn add(&self, n: i32) -> i32 { self.x + n } }
 impl Number for Point { fn value(&self) -> i32 { self.y } }
+static POINT: Point = Point { x: 1, y: 31 };
+static NUMBERS: [&(dyn Number + Sync); 2] = [&POINT, &Point { x: 2, y: 17 }];
+static BYTES: [u8; 3] = [5, 6, 7];
+static SLICE: &[u8] = &BYTES;
 fn total(p: &dyn Number) -> i32 { p.add(p.value()) }
 fn add(p: &dyn Add) -> i32 { p.add(5) }
 fn upcast(p: &dyn Number) -> i32 { add(p) }
@@ -115,6 +119,8 @@ fn main() {
     let p = Point { x: Local::new(), y: 1 };
     assert!(total(&p) == 12);
     assert!(upcast(&p) == 16);
+    assert!(NUMBERS[0].value() == 31 && NUMBERS[1].value() == 17);
+    assert!(SLICE.len() == 3 && SLICE[2] == 7);
     let make: fn(i32) -> Pick = Pick::One;
     assert!(matches!(make(22), Pick::One(22)));
     let pair = (4i32, 7i32);
@@ -631,6 +637,7 @@ fn main() -> i32 {{
         fn main() -> i32 {
             assert!(!cfg!(debug_assertions));
             assert_eq!(increment(255), 0);
+            assert_eq!(std::env::args_os().nth(1).unwrap(), "two words");
             19
         }"#,
     )
@@ -641,6 +648,7 @@ fn main() -> i32 {{
     let bin = format!("test-app{}", std::env::consts::EXE_SUFFIX);
     assert_eq!(
         Command::new(target.join("release").join(&bin))
+            .arg("two words")
             .status()
             .unwrap()
             .code(),
@@ -679,6 +687,7 @@ fn native_rebinds_cached_calls() {
             dir.join("src/main.rs"),
             format!(
                 r#"
+#![no_std]
 #[unsafe(no_mangle)]
 pub fn one() -> i32 {{ 1 }}
 #[unsafe(no_mangle)]
