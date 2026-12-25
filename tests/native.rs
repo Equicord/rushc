@@ -16,6 +16,11 @@ fn native_program() {
 unsafe extern "C" { fn putchar(c: i32) -> i32; }
 use core::sync::atomic::{AtomicUsize, Ordering};
 static COUNTER: AtomicUsize = AtomicUsize::new(13);
+static DEFAULTS: AtomicUsize = AtomicUsize::new(0);
+struct Entry(usize);
+impl Default for Entry {
+    fn default() -> Self { Self(DEFAULTS.fetch_add(1, Ordering::Relaxed)) }
+}
 struct Symbol(*const core::ffi::c_char, usize);
 unsafe impl Sync for Symbol {}
 static SYMBOL: Symbol = {
@@ -125,6 +130,12 @@ fn main() {
     assert!(unsafe { asm_test() } == 33);
     assert!(unsafe { through_static() } == 33);
     assert!(TOTAL == 309);
+    let entries: [Entry; 16] = Default::default();
+    assert!(DEFAULTS.load(Ordering::Relaxed) == 16);
+    for i in 0..16 { assert!(entries[i].0 == i); }
+    const WIDTH: usize = 2 * 3 + 1;
+    let more: [Entry; WIDTH] = Default::default();
+    assert!(DEFAULTS.load(Ordering::Relaxed) == 23 && more[6].0 == 22);
     let list = words();
     assert!(fib(7) == 13 && list[0] == "first" && list[1] == "last");
     for second in [false, true] {

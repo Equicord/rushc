@@ -907,7 +907,12 @@ impl<'s> Solver<'s> {
             | (TyKind::Ptr(left, a), TyKind::Ptr(right, b)) => a == b && one(left, right),
             (TyKind::Slice(left), TyKind::Slice(right)) => one(left, right),
             (TyKind::Array(left, a), TyKind::Array(right, b)) => {
-                one(left, right) && self.may_match(Arg::Const(*a), Arg::Const(*b))
+                let b = self.table.shallow_const(*b);
+                one(left, right)
+                    && match (self.types.array_length(*a), self.types.array_length(b)) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
             }
             (TyKind::Tuple(left), TyKind::Tuple(right)) => all(left, right),
             (TyKind::FnPtr(left), TyKind::FnPtr(right)) => {

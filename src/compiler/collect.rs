@@ -163,6 +163,44 @@ impl<'s> Types<'s> {
         }
     }
 
+    pub fn array_length(&self, count: Const) -> Option<u64> {
+        use hir::ExprKind;
+        fn literal_usize(tree: &Tree, id: hir::ExprId) -> Option<u64> {
+            use hir::Binary;
+            match tree.exprs[id as usize].kind {
+                ExprKind::Lit(hir::Lit::Int(value, word::EMPTY | word::USIZE)) => {
+                    u64::try_from(value).ok()
+                }
+                ExprKind::Binary(op, left, right) => {
+                    let a = literal_usize(tree, left)?;
+                    let b = literal_usize(tree, right)?;
+                    match op {
+                        Binary::Add => a.checked_add(b),
+                        Binary::Sub => a.checked_sub(b),
+                        Binary::Mul => a.checked_mul(b),
+                        Binary::Div => a.checked_div(b),
+                        Binary::Rem => a.checked_rem(b),
+                        Binary::BitAnd => Some(a & b),
+                        Binary::BitOr => Some(a | b),
+                        Binary::BitXor => Some(a ^ b),
+                        Binary::Shl => a.checked_shl(b.try_into().ok()?),
+                        Binary::Shr => a.checked_shr(b.try_into().ok()?),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let ConstKind::Unevaluated(ConstDef::Anon(id), _) = *count.kind() else {
+            return u64::try_from(count.as_bits()?).ok();
+        };
+        let data = self.anons[id as usize];
+        if data.origin != Origin::Signature || data.ty != Ty::USIZE() {
+            return None;
+        }
+        literal_usize(&self.signatures.get(&data.owner)?.tree, data.expr)
+    }
+
     pub fn kind(&self, item: ItemId) -> &ItemKind {
         &self.session.items[item as usize].item.kind
     }
