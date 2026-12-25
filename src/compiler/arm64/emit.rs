@@ -167,7 +167,7 @@ impl Emitter<'_> {
             }
             let floats = !p.ty.is_int() && !(self.os == Os::Windows && sig.fixed.is_some());
             let n = if floats { &mut fp } else { &mut int };
-            let reg = if p.pass == Pass::ResultAddress && sig.convention != Convention::Rust {
+            let reg = if p.pass == Pass::ResultAddress {
                 Some(8)
             } else if *n < 8 && !(var && self.os == Os::MacOs) {
                 let d = *n;
