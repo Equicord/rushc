@@ -5435,7 +5435,9 @@ ret"
                                             call.next.ok_or("missing call successor")?,
                                         ));
                                     }
-                                    ("abort" | "unreachable", []) => return Ok(Terminator::Trap),
+                                    ("abort" | "abort_immediate" | "unreachable", []) => {
+                                        return Ok(Terminator::Trap);
+                                    }
                                     _ => None,
                                 };
                                 if let Some(value) = value {
