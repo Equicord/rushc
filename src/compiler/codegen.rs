@@ -3470,11 +3470,14 @@ ret"
             Rvalue::Use(Operand::Move(from) | Operand::Copy(from))
                 if self.module.scalar_type(ty).is_none() =>
             {
+                let size = self.layout(ty)?.size as u32;
+                if size == 0 {
+                    return Ok(());
+                }
                 let (source, _) = self.place(from)?;
                 let (Home::Mem(to), Home::Mem(from)) = (dest, source) else {
                     return Err("expected aggregate storage".into());
                 };
-                let size = self.layout(ty)?.size as u32;
                 self.function.insts.push(Inst::CopyMemory {
                     to,
                     from,

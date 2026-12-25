@@ -718,6 +718,15 @@ fn main() -> i32 {{
         }
         pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
         pub fn flip(a: i32, b: i32) -> (i32, i32) { (b, a) }
+        pub fn windows(bytes: &[u8]) -> (usize, usize) {
+            let mut total = 0;
+            let mut count = 0;
+            for (i, window) in bytes.windows(3).enumerate() {
+                total += i + window[0] as usize + window[2] as usize;
+                count += 1;
+            }
+            (count, total)
+        }
         #[cfg(target_arch = "x86_64")]
         use core::arch::x86_64::*;
         #[cfg(target_arch = "x86_64")]
@@ -789,6 +798,10 @@ fn main() -> i32 {{
             assert!(!cfg!(debug_assertions));
             assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
+            let bytes = std::hint::black_box([2, 4, 6, 8, 10]);
+            assert_eq!(numbers::windows(&bytes[..2]), (0, 0));
+            assert_eq!(numbers::windows(&bytes[..3]), (1, 8));
+            assert_eq!(numbers::windows(&bytes), (3, 39));
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use core::arch::x86_64::*;

@@ -842,7 +842,8 @@ impl Addr {
 impl Function {
     pub fn fold_constants(&mut self) {
         let mut known = vec![None; self.regs.len()];
-        for (id, block) in self.blocks.iter().enumerate() {
+        for id in 0..self.blocks.len() {
+            let block = &self.blocks[id];
             for i in block.range() {
                 let inst = self.insts[i];
                 let bits = |value| match value {
@@ -903,6 +904,63 @@ impl Function {
                     };
                 } else {
                     self.defs(&inst, |r| known[r as usize] = None);
+                }
+            }
+            if let Terminator::Test { value, yes, no } = block.terminator
+                && let Some((at, n)) = known[value as usize]
+                && at == id
+            {
+                self.blocks[id].terminator = Terminator::Jump(if n == 0 { no } else { yes });
+                continue;
+            }
+            if let Terminator::Switch {
+                value,
+                cases,
+                otherwise,
+            } = block.terminator
+            {
+                let mask = u64::MAX >> (64 - self.regs[value as usize].bytes() * 8);
+                let target = |n| {
+                    self.cases[cases.range()]
+                        .iter()
+                        .find(|(bits, _)| bits & mask == n & mask)
+                        .map_or(otherwise, |&(_, to)| to)
+                };
+                if let Some((at, n)) = known[value as usize]
+                    && at == id
+                {
+                    self.blocks[id].terminator = Terminator::Jump(target(n));
+                    continue;
+                }
+                let mut source = value;
+                let mut insts = &self.insts[block.range()];
+                if let [
+                    rest @ ..,
+                    Inst::Copy {
+                        out,
+                        value: Value::Reg(r),
+                    },
+                ] = insts
+                    && *out == value
+                {
+                    source = *r;
+                    insts = rest;
+                }
+                if let Some(&Inst::Select {
+                    out,
+                    test,
+                    yes: Value::Bits(a),
+                    no: Value::Bits(b),
+                }) = insts.last()
+                    && out == source
+                    && test != source
+                    && test != value
+                {
+                    self.blocks[id].terminator = Terminator::Test {
+                        value: test,
+                        yes: target(a),
+                        no: target(b),
+                    };
                 }
             }
         }

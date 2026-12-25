@@ -109,7 +109,12 @@ impl Function {
         let mut at = 0;
         let mut branch = None;
         let mut first = None;
+        let mut visited = 0u32;
         loop {
+            if visited & (1 << at) != 0 {
+                return None;
+            }
+            visited |= 1 << at;
             let block = &self.blocks[at];
             for mut op in self.insts[block.range()].iter().copied() {
                 if let Inst::Store {
@@ -189,8 +194,8 @@ impl Function {
                         } = ops[i].0
                     {
                         if bit == 0 { no } else { yes }
-                    } else if branch.is_none() && sig.results.len() == 1 && no as usize > at {
-                        branch = Some((test, no, regs));
+                    } else if branch.is_none() && sig.results.len() == 1 {
+                        branch = Some((test, no, regs, visited));
                         yes
                     } else {
                         return None;
@@ -206,10 +211,11 @@ impl Function {
                     if let Some(value) = &mut second {
                         value.remap(&regs)?;
                     }
-                    if let Some((test, no, saved)) = branch {
+                    if let Some((test, no, saved, seen)) = branch {
                         let Some(yes) = first else {
                             first = result;
                             regs = saved;
+                            visited = seen;
                             at = no as usize;
                             continue;
                         };
@@ -235,9 +241,6 @@ impl Function {
                 }
                 _ => return None,
             };
-            if next as usize <= at {
-                return None;
-            }
             at = next as usize;
         }
     }
@@ -344,9 +347,14 @@ impl Function {
             return;
         }
         let mut uses = vec![0; self.regs.len()];
+        let mut defs = vec![0; self.regs.len()];
+        for &r in &self.params {
+            defs[r as usize] += 1;
+        }
         let mut count = |r: Reg| uses[r as usize] += 1;
         for inst in &self.insts {
             self.uses(inst, &mut count);
+            self.defs(inst, |r| defs[r as usize] += 1);
         }
         for block in &self.blocks {
             self.end_uses(&block.terminator, &mut count);
@@ -359,7 +367,7 @@ impl Function {
                 if let Inst::Load { addr, .. } | Inst::Store { addr, .. } = &mut inst
                     && let Base::Reg(r) = addr.base
                     && let Some(at) = defined[r as usize]
-                    && block.range().contains(&at)
+                    && (block.range().contains(&at) || defs[r as usize] == 1)
                     && let Inst::Address {
                         addr:
                             Addr {
@@ -400,6 +408,8 @@ impl Function {
         }
         let mut widths = vec![0; self.slots.len()];
         let vectors = self.regs.contains(&Type::V128);
+        let half = if vectors { 16 } else { 8 };
+        let mut split = false;
         let mut access = |addr: Addr, size| {
             let Base::Slot(id) = addr.base else { return };
             let width = &mut widths[id as usize];
@@ -430,15 +440,14 @@ impl Function {
                     volatile: false,
                     ..
                 } if ty.is_int() || ty == Type::V128 => access(addr, ty.bytes()),
-                Inst::CopyMemory {
-                    from, to, size: 32, ..
-                } if vectors => {
+                Inst::CopyMemory { from, to, size, .. } if size == 2 * half => {
                     for addr in [from, to] {
-                        let whole = matches!(addr.base, Base::Slot(s) if self.slots[s as usize].size == 32)
+                        let whole = matches!(addr.base, Base::Slot(s) if self.slots[s as usize].size == size)
                             && addr.offset == 0
-                            && from.offset.checked_add(16).is_some()
-                            && to.offset.checked_add(16).is_some();
-                        access(addr, if whole { 16 } else { 0 });
+                            && from.offset.checked_add(half as i32).is_some()
+                            && to.offset.checked_add(half as i32).is_some();
+                        split |= whole;
+                        access(addr, if whole { half } else { 0 });
                     }
                 }
                 Inst::CopyMemory { from, to, size, .. } => {
@@ -482,12 +491,7 @@ impl Function {
             Base::Slot(id) => regs[id as usize].map(|r| r + u32::from(addr.offset != 0)),
             _ => None,
         };
-        if vectors
-            && self
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::CopyMemory { size: 32, .. }))
-        {
+        if split {
             let original = std::mem::take(&mut self.insts);
             self.insts.reserve(original.len());
             for block in &mut self.blocks {
@@ -496,24 +500,25 @@ impl Function {
                     if let Inst::CopyMemory {
                         mut from,
                         mut to,
-                        size: 32,
+                        size,
                         align,
                     } = inst
+                        && size == 2 * half
                         && (reg(from).is_some() || reg(to).is_some())
                     {
                         self.insts.push(Inst::CopyMemory {
                             from,
                             to,
-                            size: 16,
+                            size: half,
                             align,
                         });
-                        from.offset += 16;
-                        to.offset += 16;
+                        from.offset += half as i32;
+                        to.offset += half as i32;
                         self.insts.push(Inst::CopyMemory {
                             from,
                             to,
-                            size: 16,
-                            align: align.min(16),
+                            size: half,
+                            align: align.min(half as u8),
                         });
                     } else {
                         self.insts.push(inst);
