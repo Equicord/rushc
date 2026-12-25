@@ -2,7 +2,7 @@
 name = "rushc"
 version = "0.1.0"
 edition = "2024"
-description = "Recompile Until Something Happens: fast rebuilds with the real rustc"
+description = "Recompile Until Something Happens: fast rebuilds with the real rustc and an experimental native compiler"
 license = "GPL-3.0-only"
 repository = "https://github.com/Equicord/rushc"
 
