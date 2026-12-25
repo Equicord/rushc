@@ -437,23 +437,28 @@ impl Function {
         if self.slots.is_empty() {
             return;
         }
-        let mut widths = vec![0; self.slots.len()];
+        let mut widths = vec![[0; 2]; self.slots.len()];
         let vectors = self.regs.contains(&Type::V128);
         let half = if vectors { 16 } else { 8 };
         let mut split = false;
-        let mut access = |addr: Addr, size| {
+        let mut access = |addr: Addr, size: u32| {
             let Base::Slot(id) = addr.base else { return };
-            let width = &mut widths[id as usize];
+            let fields = &mut widths[id as usize];
             let bytes = self.slots[id as usize].size;
-            if (matches!(size, 1 | 2 | 4 | 8) || vectors && size == 16)
-                && (*width == 0 || *width == size)
-                && addr.index.is_none()
-                && (bytes == size && addr.offset == 0
-                    || bytes == 2 * size && (addr.offset == 0 || addr.offset == size as i32))
-            {
-                *width = size;
+            let field = usize::from(addr.offset != 0);
+            let fits = if field == 0 {
+                size.checked_mul(2) == Some(bytes) || bytes == size && fields[1] == 0
             } else {
-                *width = u32::MAX;
+                addr.offset == (bytes / 2) as i32 && size <= bytes / 2 && fields[0] < bytes
+            };
+            if (matches!(size, 1 | 2 | 4 | 8) || vectors && size == 16)
+                && (fields[field] == 0 || fields[field] == size)
+                && addr.index.is_none()
+                && fits
+            {
+                fields[field] = size;
+            } else {
+                *fields = [u32::MAX; 2];
             }
         };
         for inst in &self.insts {
@@ -479,6 +484,15 @@ impl Function {
                             && to.offset.checked_add(half as i32).is_some();
                         split |= whole;
                         access(addr, if whole { half } else { 0 });
+                        if whole {
+                            access(
+                                Addr {
+                                    offset: half as i32,
+                                    ..addr
+                                },
+                                half,
+                            );
+                        }
                     }
                 }
                 Inst::CopyMemory { from, to, size, .. } => {
@@ -500,26 +514,28 @@ impl Function {
         let regs: Vec<_> = widths
             .into_iter()
             .zip(&mut self.slots)
-            .map(|(width, slot)| {
-                let ty = match width {
-                    1 => Type::I8,
-                    2 => Type::I16,
-                    4 => Type::I32,
-                    8 => Type::I64,
-                    16 => Type::V128,
-                    _ => return None,
-                };
-                let reg = self.regs.len() as Reg;
-                self.regs.push(ty);
-                if slot.size == 2 * width {
-                    self.regs.push(ty);
+            .map(|(fields, slot)| {
+                if fields == [0; 2] || fields[0] == u32::MAX {
+                    return [None; 2];
                 }
                 *slot = Slot { size: 0, align: 1 };
-                Some(reg)
+                fields.map(|width| {
+                    let reg = self.regs.len() as Reg;
+                    self.regs.push(match width {
+                        0 => return None,
+                        1 => Type::I8,
+                        2 => Type::I16,
+                        4 => Type::I32,
+                        8 => Type::I64,
+                        16 => Type::V128,
+                        _ => unreachable!(),
+                    });
+                    Some(reg)
+                })
             })
             .collect();
         let reg = |addr: Addr| match addr.base {
-            Base::Slot(id) => regs[id as usize].map(|r| r + u32::from(addr.offset != 0)),
+            Base::Slot(id) => regs[id as usize][usize::from(addr.offset != 0)],
             _ => None,
         };
         if split {

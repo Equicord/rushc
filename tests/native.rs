@@ -807,6 +807,10 @@ fn main() -> i32 {{
             assert!(!cfg!(debug_assertions));
             assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
+            let max = std::hint::black_box(u64::MAX);
+            assert_eq!(max.overflowing_add(1), (0, true));
+            assert_eq!(max.overflowing_sub(1), (u64::MAX - 1, false));
+            assert_eq!((max as u32).overflowing_mul(3), (u32::MAX - 2, true));
             let bytes = std::hint::black_box([2, 4, 6, 8, 10]);
             assert_eq!(numbers::windows(&bytes[..2]), (0, 0));
             assert_eq!(numbers::windows(&bytes[..3]), (1, 8));
