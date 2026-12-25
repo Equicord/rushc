@@ -175,6 +175,13 @@ fn main() {
     assert!(changed == 9);
     assert!(line() == line!());
     assert!(7u32.count_ones() == 3);
+    #[cfg(target_arch="x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_mulhi_epu16, _mm_set1_epi16};
+        let product = _mm_mulhi_epu16(_mm_set1_epi16(-1), _mm_set1_epi16(3));
+        let lanes: [u16; 8] = core::mem::transmute(product);
+        assert!(lanes[0] == 2 && lanes[7] == 2);
+    }
     let x = match borrow(&p, true) { Some(t) => t.x, None => 0 };
     assert!(x == 11);
     let y = match borrow(&p, false) { Some(t) => t.x, None => DEFAULT };
