@@ -224,7 +224,11 @@ impl Unit {
         &self.object.symbols[symbol as usize].name
     }
 
-    pub fn assembly(&mut self, asm: super::assembler::Assembly) -> Result<(), String> {
+    pub fn assembly(
+        &mut self,
+        asm: super::assembler::Assembly,
+        entry: Option<SymbolId>,
+    ) -> Result<(), String> {
         if !asm.unwind.is_empty() {
             return Err("unsupported global assembly unwind directives".into());
         }
@@ -243,6 +247,9 @@ impl Unit {
                 if symbol.place.is_some() {
                     if self.object.symbols[id].place.is_some() {
                         return Err(format!("duplicate assembly symbol {}", symbol.name));
+                    }
+                    if entry == Some(id as SymbolId) {
+                        symbol.linkage = self.object.symbols[id].linkage;
                     }
                     self.object.symbols[id] = symbol;
                 }

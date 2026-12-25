@@ -1,5 +1,5 @@
 use super::ast::ItemKind;
-use super::layout::{Encoding, Prim, Repr, Variants, mask};
+use super::layout::{Encoding, Prim, Repr, Variants, mask, sign_extend};
 use super::low::{
     self, Addr, Base, Binary, Block, Callee, Cond, Convention, Convert, Extend, FrameUse, Function,
     Inst, List, Overflow, Param, Pass, Reg, Signature, Terminator, Type, Unary, Value,
@@ -12,6 +12,7 @@ use super::object::{self, Linkage, SectionKind, SymbolId, SymbolKind};
 use super::program::Program;
 use super::resolve::{ItemId, Res, unquote};
 use super::solve::{FnKind, Found};
+use super::token::Symbol;
 use super::ty::{Abi, Args, Float, FnItem, Int, Map, Ty, TyKind, strip, subst};
 use super::ty::{Const, ConstKind, Value as ConstValue};
 use super::unit::Unit;
@@ -730,6 +731,82 @@ impl Module<'_, '_> {
         }
         Ok(symbol)
     }
+
+    fn assemble(
+        &self,
+        template: &[String],
+        options: &[Symbol],
+        operands: Vec<(Option<Symbol>, String)>,
+        entry: Option<SymbolId>,
+        location: &str,
+    ) -> Result<assembler::Assembly> {
+        let interner = &self.program.solver.types.session.interner;
+        let mut syntax = if self.target.arch == object::Arch::Arm64 {
+            assembler::Syntax::Arm64
+        } else {
+            assembler::Syntax::Intel
+        };
+        let mut raw = false;
+        for &option in options {
+            match interner.text(option) {
+                "att_syntax" if self.target.arch == object::Arch::X64 => {
+                    syntax = assembler::Syntax::Att
+                }
+                "raw" => raw = true,
+                option => return Err(format!("{location}: unknown assembly option {option}")),
+            }
+        }
+        let mut text = template.join("\n");
+        if raw && !operands.is_empty() {
+            return Err(format!("{location}: raw assembly cannot use operands"));
+        }
+        if !raw {
+            let mut names = Map::default();
+            for (index, (name, value)) in operands.into_iter().enumerate() {
+                let key = name.map_or_else(|| index.to_string(), |s| interner.text(s).to_owned());
+                if names.insert(key, value).is_some() {
+                    return Err(format!("{location}: duplicate assembly operand"));
+                }
+            }
+            let mut expanded = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            let mut implicit = 0;
+            while let Some(at) = rest.find(['{', '}']) {
+                expanded.push_str(&rest[..at]);
+                rest = &rest[at..];
+                if rest.starts_with("{{") || rest.starts_with("}}") {
+                    expanded.push_str(&rest[..1]);
+                    rest = &rest[2..];
+                    continue;
+                }
+                let Some((key, tail)) = rest.strip_prefix('{').and_then(|s| s.split_once('}'))
+                else {
+                    return Err(format!("{location}: unmatched brace in assembly"));
+                };
+                let value = if key.is_empty() {
+                    let value = names.get(&implicit.to_string());
+                    implicit += 1;
+                    value
+                } else {
+                    names.get(key)
+                };
+                expanded
+                    .push_str(value.ok_or_else(|| {
+                        format!("{location}: unknown assembly operand {{{key}}}")
+                    })?);
+                rest = tail;
+            }
+            expanded.push_str(rest);
+            text = expanded;
+        }
+        if let Some(id) = entry {
+            text = format!("{}:\n{text}\n", self.unit.name(id));
+        }
+        assembler::assemble(&text, syntax, self.target.os).map_err(|e| {
+            let line = text[..e.at as usize].matches('\n').count() + usize::from(entry.is_none());
+            format!("{location}: assembly line {line}: {}", e.message)
+        })
+    }
 }
 
 fn drop_signature(wide: bool) -> Signature {
@@ -791,118 +868,57 @@ pub fn generate(
         let hir::ExprKind::Asm(asm) = &body.tree.exprs[body.value as usize].kind else {
             return Err(format!("{location}: expected assembly"));
         };
-        let mut syntax = if target.arch == object::Arch::Arm64 {
-            assembler::Syntax::Arm64
-        } else {
-            assembler::Syntax::Intel
-        };
-        let mut raw = false;
-        for &option in &asm.options {
-            match session.interner.text(option) {
-                "att_syntax" => syntax = assembler::Syntax::Att,
-                "raw" => raw = true,
-                option => return Err(format!("{location}: unknown assembly option {option}")),
-            }
-        }
-        let mut text = asm.template.join("\n");
-        if !raw {
-            let mut names = Map::default();
-            for (index, (name, operand)) in asm.operands.iter().enumerate() {
-                let path = |expr: u32| match body.tree.exprs[expr as usize].kind {
-                    hir::ExprKind::Path(hir::Path {
-                        target: hir::Target::Def(Res::Item(item)),
-                        ..
-                    }) => Ok(item),
-                    _ => Err(format!("{location}: unresolved assembly symbol")),
-                };
-                let value = match *operand {
-                    hir::Operand::Sym(expr) => {
-                        let symbol = module.symbol(path(expr)?, Args::empty())?;
-                        module.unit.name(symbol).to_owned()
-                    }
-                    hir::Operand::Const(expr) => {
-                        let bits = match &body.tree.exprs[expr as usize].kind {
-                            hir::ExprKind::Lit(hir::Lit::Int(bits, _)) => *bits,
-                            hir::ExprKind::Method(base, method, args)
-                                if args.is_empty()
-                                    && module
-                                        .program
-                                        .solver
-                                        .types
-                                        .session
-                                        .interner
-                                        .text(method.name)
-                                        == "len" =>
-                            {
-                                let ty = module.program.solver.types.type_of(path(*base)?);
-                                let TyKind::Array(_, count) = ty.kind() else {
-                                    return Err(format!("{location}: expected a constant array"));
-                                };
-                                module
-                                    .program
-                                    .bits(*count)
-                                    .map_err(|e| format!("{location}: array length: {e:?}"))?
-                            }
-                            _ => module
-                                .program
-                                .evaluate(Source::Item(path(expr)?), Args::empty())
-                                .map_err(|e| format!("{location}: assembly constant: {e:?}"))?
-                                .as_bits()
-                                .ok_or_else(|| {
-                                    format!("{location}: expected an integer constant")
-                                })?,
-                        };
-                        bits.to_string()
-                    }
-                    _ => return Err(format!("{location}: expected a sym or const operand")),
-                };
-                let key = name.map_or_else(
-                    || index.to_string(),
-                    |s| {
-                        module
-                            .program
-                            .solver
-                            .types
-                            .session
-                            .interner
-                            .text(s)
-                            .to_owned()
-                    },
-                );
-                names.insert(key, value);
-            }
-            let mut expanded = String::new();
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find(['{', '}']) {
-                expanded.push_str(&rest[..at]);
-                rest = &rest[at..];
-                if rest.starts_with("{{") || rest.starts_with("}}") {
-                    expanded.push_str(&rest[..1]);
-                    rest = &rest[2..];
-                    continue;
+        let mut operands = Vec::new();
+        for (name, operand) in &asm.operands {
+            let path = |expr: u32| match body.tree.exprs[expr as usize].kind {
+                hir::ExprKind::Path(hir::Path {
+                    target: hir::Target::Def(Res::Item(item)),
+                    ..
+                }) => Ok(item),
+                _ => Err(format!("{location}: unresolved assembly symbol")),
+            };
+            let value = match *operand {
+                hir::Operand::Sym(expr) => {
+                    let symbol = module.symbol(path(expr)?, Args::empty())?;
+                    module.unit.name(symbol).to_owned()
                 }
-                let Some((key, tail)) = rest.strip_prefix('{').and_then(|s| s.split_once('}'))
-                else {
-                    return Err(format!("{location}: unmatched brace in assembly"));
-                };
-                expanded.push_str(
-                    names
-                        .get(key)
-                        .ok_or_else(|| format!("{location}: unknown assembly operand {key}"))?,
-                );
-                rest = tail;
-            }
-            expanded.push_str(rest);
-            text = expanded;
+                hir::Operand::Const(expr) => {
+                    let bits = match &body.tree.exprs[expr as usize].kind {
+                        hir::ExprKind::Lit(hir::Lit::Int(bits, _)) => *bits,
+                        hir::ExprKind::Method(base, method, args)
+                            if args.is_empty()
+                                && module
+                                    .program
+                                    .solver
+                                    .types
+                                    .session
+                                    .interner
+                                    .text(method.name)
+                                    == "len" =>
+                        {
+                            let ty = module.program.solver.types.type_of(path(*base)?);
+                            let TyKind::Array(_, count) = ty.kind() else {
+                                return Err(format!("{location}: expected a constant array"));
+                            };
+                            module
+                                .program
+                                .bits(*count)
+                                .map_err(|e| format!("{location}: array length: {e:?}"))?
+                        }
+                        _ => module
+                            .program
+                            .evaluate(Source::Item(path(expr)?), Args::empty())
+                            .map_err(|e| format!("{location}: assembly constant: {e:?}"))?
+                            .as_bits()
+                            .ok_or_else(|| format!("{location}: expected an integer constant"))?,
+                    };
+                    bits.to_string()
+                }
+                _ => return Err(format!("{location}: expected a sym or const operand")),
+            };
+            operands.push((*name, value));
         }
-        let asm = assembler::assemble(&text, syntax, target.os).map_err(|e| {
-            let line = text[..e.at as usize]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
-            format!("{location}: assembly line {line}: {}", e.message)
-        })?;
+        let asm = module.assemble(&asm.template, &asm.options, operands, None, &location)?;
         assemblies.push(asm);
     }
     for item in 0..count {
@@ -1201,42 +1217,50 @@ pub fn generate(
             if let Some(End::Asm(asm)) = body.blocks.first().map(|block| &block.end)
                 && matches!(asm.kind, hir::AsmKind::Naked)
             {
-                let mut text = asm.template.join("\n");
-                for (i, (label, value)) in asm.operands.iter().enumerate() {
-                    let mir::AsmOperand::Fn(function) = value else {
-                        return Err("unsupported naked assembly operand".into());
-                    };
-                    let TyKind::FnDef(FnItem::Fn(item), params) = *subst(function.ty, &args).kind()
-                    else {
-                        return Err("expected a function symbol".into());
-                    };
-                    let id = module.symbol(item, params)?;
-                    let key = label
-                        .map(|s| {
-                            module
+                let mut operands = Vec::new();
+                for (label, operand) in &asm.operands {
+                    let value = match operand {
+                        mir::AsmOperand::Fn(function) => {
+                            let TyKind::FnDef(FnItem::Fn(item), params) =
+                                *subst(function.ty, &args).kind()
+                            else {
+                                return Err(format!("{name}: expected a function symbol"));
+                            };
+                            let id = module.symbol(item, params)?;
+                            module.unit.name(id).to_owned()
+                        }
+                        mir::AsmOperand::Static(item) => {
+                            let id = module.symbol(*item, Args::empty())?;
+                            module.unit.name(id).to_owned()
+                        }
+                        mir::AsmOperand::Const(mir::Constant {
+                            kind: Literal::Body(source, params),
+                            ..
+                        }) => {
+                            let constant = module
                                 .program
-                                .solver
-                                .types
-                                .session
-                                .interner
-                                .text(s)
-                                .to_owned()
-                        })
-                        .unwrap_or_else(|| i.to_string());
-                    text = text
-                        .replace(&format!("{{{key}}}"), module.unit.name(id))
-                        .replacen("{}", module.unit.name(id), 1);
+                                .evaluate(*source, subst(*params, &args))
+                                .map_err(|e| format!("{name}: assembly constant: {e:?}"))?;
+                            let ConstKind::Value(ty, ConstValue::Scalar(bits)) = *constant.kind()
+                            else {
+                                return Err(format!("{name}: expected an integer constant"));
+                            };
+                            let TyKind::Int(int) = ty.kind() else {
+                                return Err(format!("{name}: expected an integer constant"));
+                            };
+                            if int.signed() {
+                                sign_extend(bits, u64::from(int.bits() / 8)).to_string()
+                            } else {
+                                bits.to_string()
+                            }
+                        }
+                        _ => return Err(format!("{name}: expected a sym or const operand")),
+                    };
+                    operands.push((*label, value));
                 }
-                let label = module.unit.name(symbol);
-                let text = format!("{label}:\n{text}\n");
-                let syntax = if target.arch == object::Arch::Arm64 {
-                    assembler::Syntax::Arm64
-                } else {
-                    assembler::Syntax::Intel
-                };
-                let asm = assembler::assemble(&text, syntax, target.os)
-                    .map_err(|e| format!("{name}: {}", e.message))?;
-                module.unit.assembly(asm)?;
+                let asm =
+                    module.assemble(&asm.template, &asm.options, operands, Some(symbol), &name)?;
+                module.unit.assembly(asm, Some(symbol))?;
                 compiled_count += 1;
                 return Ok(());
             }
@@ -1292,7 +1316,7 @@ pub fn generate(
         return Err(failures.join("\n"));
     }
     for asm in assemblies {
-        module.unit.assembly(asm)?;
+        module.unit.assembly(asm, None)?;
     }
     if let Some(plan) = plan {
         deferred = plan.save(&mut module, deferred, compiled_count)?;
@@ -2170,7 +2194,7 @@ impl Lower<'_, '_, '_> {
                 let text = format!("{}:\n{body}\n", self.module.unit.name(id));
                 let asm = assembler::assemble(&text, syntax, os)
                     .map_err(|e| format!("{name} assembly at {}: {}", e.at, e.message))?;
-                self.module.unit.assembly(asm)?;
+                self.module.unit.assembly(asm, Some(id))?;
             }
             self.module.helpers.insert(name.to_owned(), id);
             id

@@ -65,7 +65,7 @@ struct Set<'a>(&'a mut i32);
 impl Drop for Set<'_> { fn drop(&mut self) { *self.0 = 9; } }
 #[track_caller]
 fn line() -> u32 { core::panic::Location::caller().line() }
-fn number() -> i32 { 33 }
+extern "C" fn number() -> i32 { 33 }
 #[cfg(all(target_arch="x86_64", not(target_os="macos")))]
 core::arch::global_asm!(".globl asm_test", "asm_test:", "jmp {f}", f = sym number);
 #[cfg(all(target_arch="x86_64",target_os="macos"))]
@@ -75,6 +75,17 @@ core::arch::global_asm!(".globl asm_test", "asm_test:", "b {f}", f = sym number)
 #[cfg(all(target_arch="aarch64",target_os="macos"))]
 core::arch::global_asm!(".globl _asm_test", "_asm_test:", "b {f}", f = sym number);
 unsafe extern "C" { fn asm_test() -> i32; }
+
+static CALLBACK: extern "C" fn() -> i32 = number;
+#[unsafe(naked)]
+unsafe extern "C" fn through_static() -> i32 {
+    #[cfg(target_arch="x86_64")]
+    core::arch::naked_asm!("jmp qword ptr [rip + {ptr}]", ptr = sym CALLBACK);
+    #[cfg(all(target_arch="aarch64",target_os="macos"))]
+    core::arch::naked_asm!("adrp x16, {ptr}@PAGE", "ldr x16, [x16, {ptr}@PAGEOFF]", "br x16", ptr = sym CALLBACK);
+    #[cfg(all(target_arch="aarch64",not(target_os="macos")))]
+    core::arch::naked_asm!("adrp x16, {ptr}", "ldr x16, [x16, :lo12:{ptr}]", "br x16", ptr = sym CALLBACK);
+}
 
 fn fib(n: u32) -> u32 {
     if n < 2 { n } else { fib(n - 2) + fib(n - 1) }
@@ -94,6 +105,7 @@ fn main() {
     struct Local;
     impl Local { fn new() -> i32 { 11 } }
     assert!(unsafe { asm_test() } == 33);
+    assert!(unsafe { through_static() } == 33);
     assert!(TOTAL == 309);
     let list = words();
     assert!(fib(7) == 13 && list[0] == "first" && list[1] == "last");
@@ -177,6 +189,29 @@ fn native_object() {
 #![no_std]
 struct Point { x: i32, y: i32 }
 const STEP: i32 = 3 * 4;
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn immediate() -> i32 {
+    #[cfg(target_arch="x86_64")]
+    core::arch::naked_asm!("jmp {}", sym literal::<STEP>);
+    #[cfg(target_arch="aarch64")]
+    core::arch::naked_asm!("b {}", sym literal::<STEP>);
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn literal<const N: i32>() -> i32 {
+    #[cfg(target_arch="x86_64")]
+    core::arch::naked_asm!(
+        "movl ${}, %eax", "addl ${0}, %eax", "subl ${delta}, %eax", "ret",
+        const N, delta = const -18i32, options(att_syntax),
+    );
+    #[cfg(target_arch="aarch64")]
+    core::arch::naked_asm!(
+        "mov w0, #{}", "add w0, w0, #{0}", "add w0, w0, #{delta}", "ret",
+        const N, delta = const 18,
+    );
+}
+
 fn shift(p: &mut Point) { p.x += STEP; p.y -= STEP; }
 fn choose<T: Copy>(a: T, b: T, flag: bool) -> T { if flag { a } else { b } }
 
@@ -255,11 +290,13 @@ unsafe extern "C" {
     #[cfg(all(windows, target_arch="x86_64"))]
     fn transform(x: Small, y: Large, f: extern "C" fn(Large) -> Small) -> Large;
     fn calculate(x: i32, y: i32) -> i32;
+    fn immediate() -> i32;
     fn scale(x: f64, y: f64) -> f64;
     fn cast_wide(x: f64, signed: bool, high: bool) -> u64;
 }
 
 fn main() {
+    assert_eq!(unsafe { immediate() }, 42);
     let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
     assert_eq!((y.0, y.1, y.2), (5, 3, 16));
     let p = unsafe { combine(Pair(2, 5), Pair(7, 11), swap) };
