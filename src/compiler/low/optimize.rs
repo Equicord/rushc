@@ -4,8 +4,9 @@ use crate::compiler::ty::Map;
 pub struct Leaf {
     signature: Signature,
     ops: Vec<(Inst, Type)>,
-    result: Value,
+    result: Option<Value>,
     second: Option<Value>,
+    stores: Vec<(i32, Type, Value)>,
 }
 
 impl Value {
@@ -24,8 +25,21 @@ impl Inst {
                 value.remap(regs)?;
                 out
             }
-            Inst::Unary { out, value, .. } | Inst::Convert { out, value, .. } => {
+            Inst::Unary { out, value, .. }
+            | Inst::Convert { out, value, .. }
+            | Inst::Splat { out, value, .. }
+            | Inst::Bitmask { out, value, .. } => {
                 *value = regs[*value as usize]?;
+                out
+            }
+            Inst::VectorCompare {
+                out, left, right, ..
+            }
+            | Inst::VectorBinary {
+                out, left, right, ..
+            } => {
+                *left = regs[*left as usize]?;
+                *right = regs[*right as usize]?;
                 out
             }
             Inst::Binary {
@@ -69,13 +83,20 @@ impl Inst {
 impl Function {
     pub fn leaf(&self) -> Option<Leaf> {
         let sig = &self.signatures[self.signature as usize];
+        let indirect = sig
+            .params
+            .first()
+            .is_some_and(|p| p.pass == Pass::ResultAddress);
         if self.insts.len() > 32
             || self.blocks.len() > 12
             || self.regs.len() > 64
             || self.features.0 != 0
             || sig.convention != Convention::Rust
-            || !(1..=2).contains(&sig.results.len())
-            || sig.params.iter().any(|p| p.pass != Pass::Direct)
+            || sig.results.is_empty() != indirect
+            || sig.results.len() > 2
+            || sig.params[usize::from(indirect)..]
+                .iter()
+                .any(|p| p.pass != Pass::Direct)
         {
             return None;
         }
@@ -84,12 +105,35 @@ impl Function {
             regs[r as usize] = Some(i as Reg);
         }
         let mut ops = Vec::new();
+        let mut stores = Vec::new();
         let mut at = 0;
         let mut branch = None;
         let mut first = None;
         loop {
             let block = &self.blocks[at];
             for mut op in self.insts[block.range()].iter().copied() {
+                if let Inst::Store {
+                    addr:
+                        Addr {
+                            base: Base::Reg(r),
+                            index: None,
+                            offset,
+                        },
+                    ty,
+                    mut value,
+                    volatile: false,
+                } = op
+                    && indirect
+                    && regs[r as usize] == Some(0)
+                    && stores.len() < 2
+                {
+                    value.remap(&regs)?;
+                    stores.push((offset, ty, value));
+                    continue;
+                }
+                if !stores.is_empty() {
+                    return None;
+                }
                 if branch.is_some()
                     && !matches!(
                         op,
@@ -154,15 +198,17 @@ impl Function {
                 }
                 Terminator::Return(list) => {
                     let results = &self.values[list.range()];
-                    let mut result = results[0];
-                    result.remap(&regs)?;
+                    let mut result = results.first().copied();
+                    if let Some(value) = &mut result {
+                        value.remap(&regs)?;
+                    }
                     let mut second = results.get(1).copied();
                     if let Some(value) = &mut second {
                         value.remap(&regs)?;
                     }
                     if let Some((test, no, saved)) = branch {
                         let Some(yes) = first else {
-                            first = Some(result);
+                            first = result;
                             regs = saved;
                             at = no as usize;
                             continue;
@@ -173,17 +219,18 @@ impl Function {
                                 out,
                                 test,
                                 yes,
-                                no: result,
+                                no: result?,
                             },
                             sig.results[0].ty,
                         ));
-                        result = Value::Reg(out);
+                        result = Some(Value::Reg(out));
                     }
                     return Some(Leaf {
                         signature: sig.clone(),
                         ops,
                         result,
                         second,
+                        stores,
                     });
                 }
                 _ => return None,
@@ -212,8 +259,9 @@ impl Function {
                 return None;
             }
             match self.values[results.range()] {
-                [Value::Reg(out)] => Some((f, args, out, None)),
-                [Value::Reg(out), Value::Reg(other)] => Some((f, args, out, Some(other))),
+                [] => Some((f, args, None, None)),
+                [Value::Reg(out)] => Some((f, args, Some(out), None)),
+                [Value::Reg(out), Value::Reg(other)] => Some((f, args, Some(out), Some(other))),
                 _ => None,
             }
         };
@@ -250,7 +298,22 @@ impl Function {
                     self.regs.push(ty);
                     self.insts.push(op);
                 }
-                let mut value = f.result;
+                let Some((mut value, out)) = f.result.zip(out) else {
+                    for &(offset, ty, mut value) in &f.stores {
+                        value.remap(&regs).unwrap();
+                        self.insts.push(Inst::Store {
+                            addr: Addr {
+                                base: Base::Reg(regs[0].unwrap()),
+                                index: None,
+                                offset,
+                            },
+                            ty,
+                            value,
+                            volatile: false,
+                        });
+                    }
+                    continue;
+                };
                 value.remap(&regs).unwrap();
                 if let Some((mut second, other)) = f.second.zip(other) {
                     second.remap(&regs).unwrap();
@@ -295,7 +358,6 @@ impl Function {
                 let mut inst = self.insts[i];
                 if let Inst::Load { addr, .. } | Inst::Store { addr, .. } = &mut inst
                     && let Base::Reg(r) = addr.base
-                    && uses[r as usize] == 1
                     && let Some(at) = defined[r as usize]
                     && block.range().contains(&at)
                     && let Inst::Address {
@@ -311,7 +373,8 @@ impl Function {
                 {
                     addr.base = Base::Slot(slot);
                     addr.offset = offset;
-                    remove[at] = true;
+                    uses[r as usize] -= 1;
+                    remove[at] = uses[r as usize] == 0;
                     self.insts[i] = inst;
                 }
                 self.defs(&inst, |r| defined[r as usize] = Some(i));
@@ -336,11 +399,12 @@ impl Function {
             return;
         }
         let mut widths = vec![0; self.slots.len()];
+        let vectors = self.regs.contains(&Type::V128);
         let mut access = |addr: Addr, size| {
             let Base::Slot(id) = addr.base else { return };
             let width = &mut widths[id as usize];
             let bytes = self.slots[id as usize].size;
-            if matches!(size, 1 | 2 | 4 | 8)
+            if (matches!(size, 1 | 2 | 4 | 8) || vectors && size == 16)
                 && (*width == 0 || *width == size)
                 && addr.index.is_none()
                 && (bytes == size && addr.offset == 0
@@ -357,7 +421,7 @@ impl Function {
                     addr,
                     out,
                     volatile: false,
-                } if self.regs[out as usize].is_int() => {
+                } if self.regs[out as usize].is_int() || self.regs[out as usize] == Type::V128 => {
                     access(addr, self.regs[out as usize].bytes());
                 }
                 Inst::Store {
@@ -365,12 +429,23 @@ impl Function {
                     ty,
                     volatile: false,
                     ..
-                } if ty.is_int() => access(addr, ty.bytes()),
+                } if ty.is_int() || ty == Type::V128 => access(addr, ty.bytes()),
+                Inst::CopyMemory {
+                    from, to, size: 32, ..
+                } if vectors => {
+                    for addr in [from, to] {
+                        let whole = matches!(addr.base, Base::Slot(s) if self.slots[s as usize].size == 32)
+                            && addr.offset == 0
+                            && from.offset.checked_add(16).is_some()
+                            && to.offset.checked_add(16).is_some();
+                        access(addr, if whole { 16 } else { 0 });
+                    }
+                }
                 Inst::CopyMemory { from, to, size, .. } => {
                     access(from, size);
                     access(to, size);
                 }
-                Inst::FillMemory { to, size, .. } => access(to, size),
+                Inst::FillMemory { to, size, .. } => access(to, if size <= 8 { size } else { 0 }),
                 Inst::Address { addr, .. }
                 | Inst::Load { addr, .. }
                 | Inst::Store { addr, .. }
@@ -391,6 +466,7 @@ impl Function {
                     2 => Type::I16,
                     4 => Type::I32,
                     8 => Type::I64,
+                    16 => Type::V128,
                     _ => return None,
                 };
                 let reg = self.regs.len() as Reg;
@@ -406,6 +482,46 @@ impl Function {
             Base::Slot(id) => regs[id as usize].map(|r| r + u32::from(addr.offset != 0)),
             _ => None,
         };
+        if vectors
+            && self
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::CopyMemory { size: 32, .. }))
+        {
+            let original = std::mem::take(&mut self.insts);
+            self.insts.reserve(original.len());
+            for block in &mut self.blocks {
+                let start = self.insts.len() as u32;
+                for &inst in &original[block.range()] {
+                    if let Inst::CopyMemory {
+                        mut from,
+                        mut to,
+                        size: 32,
+                        align,
+                    } = inst
+                        && (reg(from).is_some() || reg(to).is_some())
+                    {
+                        self.insts.push(Inst::CopyMemory {
+                            from,
+                            to,
+                            size: 16,
+                            align,
+                        });
+                        from.offset += 16;
+                        to.offset += 16;
+                        self.insts.push(Inst::CopyMemory {
+                            from,
+                            to,
+                            size: 16,
+                            align: align.min(16),
+                        });
+                    } else {
+                        self.insts.push(inst);
+                    }
+                }
+                block.insts = start..self.insts.len() as u32;
+            }
+        }
         for inst in &mut self.insts {
             *inst = match *inst {
                 Inst::Load { out, addr, .. } if let Some(r) = reg(addr) => Inst::Copy {
