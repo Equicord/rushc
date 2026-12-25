@@ -3062,6 +3062,28 @@ ret"
                 };
                 let machine = self.module.scalar(tag_ty)?;
                 let output = self.module.scalar(ty)?;
+                if matches!(encoding, Encoding::Direct)
+                    && (matches!(value, Rvalue::Discriminant(_))
+                        || tags.iter().enumerate().all(|(i, &bits)| bits == i as u128))
+                {
+                    if machine == output {
+                        return self.write(dest, ty, Value::Reg(raw));
+                    }
+                    let op = if machine.bytes() > output.bytes() {
+                        Convert::Truncate
+                    } else if matches!(tag.prim, Prim::Int(_, true)) {
+                        Convert::SignExtend
+                    } else {
+                        Convert::ZeroExtend
+                    };
+                    let out = self.reg(output);
+                    self.function.insts.push(Inst::Convert {
+                        op,
+                        out,
+                        value: raw,
+                    });
+                    return self.write(dest, ty, Value::Reg(out));
+                }
                 let (fallback, first, last) = match encoding {
                     Encoding::Direct => (0, 1, tags.len() as u32 - 1),
                     Encoding::Niche {

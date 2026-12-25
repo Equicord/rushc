@@ -41,6 +41,8 @@ const TOTAL: u32 = {
 
 struct Point { x: i32, y: i32 }
 enum Pick { One(i32), Both(Point), None }
+enum Offset { Before = -5, After = 13 }
+enum Byte { Low = 1, High = 255 }
 static DEFAULT: i32 = 7;
 const ORIGIN: Point = Point { x: 0, y: 9 };
 
@@ -147,6 +149,11 @@ fn main() {
     assert!(calc(Point { x: 2, y: 3 }) == 5);
     assert!(calc(ORIGIN) == 9);
     assert!(calc(Point { x: -1, y: 4 }) == 0);
+    for offset in [Offset::Before, Offset::After] {
+        let expected = match offset { Offset::Before => -5, Offset::After => 13 };
+        assert!(offset as isize == expected);
+    }
+    assert!(Byte::Low as usize == 1 && Byte::High as usize == 255);
     let p = Point { x: Local::new(), y: 1 };
     assert!(total(&p) == 12);
     assert!(upcast(&p) == 16);
