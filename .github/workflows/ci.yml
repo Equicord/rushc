@@ -42,6 +42,11 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable-${{ matrix.target }} --profile minimal --component rust-src
       - run: cargo test --locked
+      - name: Fetch standard library dependencies for offline tests
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo fetch --locked --manifest-path "$(rustc --print sysroot | tr -d '\r')/lib/rustlib/src/rust/library/Cargo.toml"
       - run: cargo test --locked --test native -- --ignored
       - run: cargo run --locked -- run -- --version
       - name: Package Rushc
