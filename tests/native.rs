@@ -105,6 +105,20 @@ fn show(text: &[u8]) {
 
 fn words() -> &'static [&'static str] { &["first", "last"] }
 
+struct Token(u8);
+fn row(second: bool) -> &'static [Token] {
+    match second {
+        false => &[Token(3), Token(5), Token(7), Token(11)],
+        true => &[Token(17), Token(19), Token(23), Token(29)],
+    }
+}
+fn other_row(second: bool) -> &'static [Token] {
+    match second {
+        false => &[Token(31), Token(37), Token(41), Token(43)],
+        true => &[Token(47), Token(53), Token(59), Token(61)],
+    }
+}
+
 fn main() {
     struct Local;
     impl Local { fn new() -> i32 { 11 } }
@@ -113,6 +127,12 @@ fn main() {
     assert!(TOTAL == 309);
     let list = words();
     assert!(fib(7) == 13 && list[0] == "first" && list[1] == "last");
+    for second in [false, true] {
+        let a = row(second);
+        let b = other_row(second);
+        assert!(a[0].0 == if second { 17 } else { 3 });
+        assert!(b[3].0 == if second { 61 } else { 43 });
+    }
     assert!(calc(Point { x: 2, y: 3 }) == 5);
     assert!(calc(ORIGIN) == 9);
     assert!(calc(Point { x: -1, y: 4 }) == 0);

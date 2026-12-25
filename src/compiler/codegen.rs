@@ -1603,12 +1603,28 @@ impl Lower<'_, '_, '_> {
         let body = self.body;
         let convention = self.function.signatures[0].convention;
         let mut borrowed = vec![false; body.vars.len()];
+        let mut promote = vec![false; body.vars.len()];
         for block in &body.blocks {
-            for (stmt, _) in &block.stmts {
+            for (stmt, _) in block.stmts.iter().rev() {
                 if let Stmt::Assign(_, Rvalue::Ref(_, p) | Rvalue::Raw(_, p)) = stmt
                     && !p.parts.contains(&Part::Deref)
                 {
                     borrowed[p.var as usize] = true;
+                }
+                match stmt {
+                    Stmt::Assign(_, Rvalue::Ref(mir::Borrow::Shared, p)) if p.parts.is_empty() => {
+                        promote[p.var as usize] = true;
+                    }
+                    Stmt::Assign(p, Rvalue::Make(_, fields)) if promote[p.var as usize] => {
+                        for field in fields {
+                            if let Operand::Copy(src) | Operand::Move(src) = field
+                                && src.parts.is_empty()
+                            {
+                                promote[src.var as usize] = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1723,10 +1739,10 @@ impl Lower<'_, '_, '_> {
                                         ),
                                     ))),
                                     Literal::Scalar(bits) => Some(Const::scalar(c.ty, bits)),
-                                    Literal::Const(k) if borrowed[place.var as usize] => {
+                                    Literal::Const(k) if promote[place.var as usize] => {
                                         self.module.program.value(subst(k, &self.args)).ok()
                                     }
-                                    Literal::Body(source, args) if borrowed[place.var as usize] => {
+                                    Literal::Body(source, args) if promote[place.var as usize] => {
                                         self.module
                                             .program
                                             .evaluate(source, subst(args, &self.args))
@@ -1744,17 +1760,27 @@ impl Lower<'_, '_, '_> {
                                 Rvalue::Ref(mir::Borrow::Shared, p) if p.parts == [Part::Deref] => {
                                     literals.get(&p.var).copied()
                                 }
-                                Rvalue::Make(Shape::Array(_), fields)
-                                    if borrowed[place.var as usize] =>
-                                {
-                                    fields.iter().map(constant).collect::<Option<Vec<_>>>().map(
-                                        |values| {
-                                            Const::new(ConstKind::Value(
-                                                self.locals[place.var as usize].1,
-                                                ConstValue::Tree(0, values.into()),
-                                            ))
-                                        },
-                                    )
+                                Rvalue::Make(shape, fields) if promote[place.var as usize] => {
+                                    let ty = self.locals[place.var as usize].1;
+                                    let values =
+                                        fields.iter().map(constant).collect::<Option<Vec<_>>>();
+                                    let solver = &mut self.module.program.solver;
+                                    let variant = match shape {
+                                        Shape::Array(_) | Shape::Tuple => Some(0),
+                                        Shape::Adt(item, index, _, None)
+                                            if *item != solver.lang.unsafe_cell
+                                                && !solver.needs_drop(0, ty) =>
+                                        {
+                                            Some(*index)
+                                        }
+                                        _ => None,
+                                    };
+                                    variant.zip(values).map(|(index, fields)| {
+                                        Const::new(ConstKind::Value(
+                                            ty,
+                                            ConstValue::Tree(index, fields.into()),
+                                        ))
+                                    })
                                 }
                                 _ => None,
                             };
