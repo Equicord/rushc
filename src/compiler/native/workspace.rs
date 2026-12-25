@@ -292,6 +292,7 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
         .spawn(move || -> Result<(), String> {
             let mut graph = Graph {
                 frontend: Frontend::default(),
+                pending: HashMap::new(),
                 root: 0,
                 restored: false,
                 snapshot: None,
@@ -367,6 +368,43 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
                         }
                     }
                 }
+                if release
+                    && !graph.restored
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                {
+                    let mut todo = vec![index];
+                    let mut seen = BTreeSet::new();
+                    while let Some(owner) = todo.pop() {
+                        if graph.pending.len() == 2 {
+                            break;
+                        }
+                        let unit = &graph.units[owner];
+                        if !seen.insert(owner) || unit.is_std || unit.mode == "run-custom-build" {
+                            continue;
+                        }
+                        todo.extend(unit.dependencies.iter().map(|dep| dep.index));
+                        if owner == index || !unit.pkg_id.starts_with("registry+") {
+                            continue;
+                        }
+                        let Some((run, build)) = graph.script(owner)? else {
+                            continue;
+                        };
+                        if graph.pending.contains_key(&run)
+                            || graph.units[run]
+                                .dependencies
+                                .iter()
+                                .any(|dep| dep.index != build && !graph.units[dep.index].is_std)
+                            || !graph.units[build]
+                                .dependencies
+                                .iter()
+                                .any(|dep| graph.units[dep.index].target.name == "cc")
+                        {
+                            continue;
+                        }
+                        let (root, mut options) = graph.options(owner)?;
+                        graph.build_script(run, build, &root, &mut options, Script::Prefetch)?;
+                    }
+                }
                 let id = graph.load(index)?;
                 if env::var_os("RUSHC_TIMINGS").is_some() {
                     eprintln!("   Loaded {name} in {:.3}s", start.elapsed().as_secs_f64());
@@ -391,7 +429,14 @@ pub fn compile(manifest: PathBuf, args: Vec<String>) -> Result<bool, String> {
     Ok(true)
 }
 
+enum Script {
+    Dependency,
+    Target,
+    Prefetch,
+}
+
 struct Graph {
+    pending: HashMap<usize, std::thread::JoinHandle<Result<String, String>>>,
     frontend: Frontend,
     root: usize,
     restored: bool,
@@ -427,15 +472,40 @@ struct Inputs {
 
 impl Inputs {
     fn current(&self, graph: &Graph) -> bool {
-        self.stamp == graph.stamp
-            && self
+        if self.stamp != graph.stamp
+            || self
                 .scripts
                 .iter()
-                .all(|(root, text, stamp)| graph.script_stamp(root, text) == *stamp)
-            && self.files.iter().all(|(path, expected)| match expected {
-                None => !path.is_file(),
-                Some(hash) => fs::read(path).is_ok_and(|bytes| input_hash(&bytes) == *hash),
-            })
+                .any(|(root, text, stamp)| graph.script_stamp(root, text) != *stamp)
+        {
+            return false;
+        }
+        let current = |(path, expected): (&PathBuf, &Option<u64>)| match expected {
+            None => !path.is_file(),
+            Some(hash) => fs::read(path).is_ok_and(|bytes| input_hash(&bytes) == *hash),
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        if workers == 1 || self.files.len() < 256 {
+            return self.files.iter().all(current);
+        }
+        let files = self.files.iter().collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let jobs = files
+                .chunks(files.len().div_ceil(workers))
+                .map(|chunk| scope.spawn(move || chunk.iter().copied().all(current)))
+                .collect::<Vec<_>>();
+            jobs.into_iter().all(|job| job.join().unwrap())
+        })
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        for (_, job) in self.pending.drain() {
+            let _ = job.join();
+        }
     }
 }
 
@@ -595,10 +665,26 @@ impl Graph {
         Ok(())
     }
 
-    fn load(&mut self, index: usize) -> Result<CrateId, String> {
-        if let Some(&id) = self.frontend.loaded.get(&index) {
-            return Ok(id);
-        }
+    fn script(&self, index: usize) -> Result<Option<(usize, usize)>, String> {
+        let unit = &self.units[index];
+        let Some(run) = unit
+            .dependencies
+            .iter()
+            .map(|dep| dep.index)
+            .find(|&i| self.units[i].mode == "run-custom-build")
+        else {
+            return Ok(None);
+        };
+        let build = self.units[run]
+            .dependencies
+            .iter()
+            .map(|dep| dep.index)
+            .find(|&i| self.units[i].pkg_id == unit.pkg_id && self.units[i].mode == "build")
+            .ok_or_else(|| format!("missing build script for {}", unit.pkg_id))?;
+        Ok(Some((run, build)))
+    }
+
+    fn options(&self, index: usize) -> Result<(PathBuf, Options), String> {
         let unit = &self.units[index];
         let t = &unit.target;
         let root = t
@@ -656,6 +742,17 @@ impl Graph {
                 .env
                 .insert(format!("CARGO_PKG_VERSION_{key}"), value.to_owned());
         }
+        Ok((root, options))
+    }
+
+    fn load(&mut self, index: usize) -> Result<CrateId, String> {
+        if let Some(&id) = self.frontend.loaded.get(&index) {
+            return Ok(id);
+        }
+        let (root, mut options) = self.options(index)?;
+        let unit = &self.units[index];
+        let package = options.env["CARGO_PKG_NAME"].as_str();
+        let version = &options.env["CARGO_PKG_VERSION"];
         let parallel = if unit.pkg_id.starts_with("registry+")
             && package == "cc"
             && unit.features.iter().any(|f| f == "parallel")
@@ -679,22 +776,13 @@ impl Graph {
         } else {
             None
         };
-        let mut deps = Vec::new();
-        let mut script = None;
-        for dep in &unit.dependencies {
-            let child = &self.units[dep.index];
-            if child.mode == "run-custom-build" {
-                let build = child
-                    .dependencies
-                    .iter()
-                    .map(|d| d.index)
-                    .find(|&i| self.units[i].pkg_id == unit.pkg_id && self.units[i].mode == "build")
-                    .ok_or_else(|| format!("missing build script for {}", unit.pkg_id))?;
-                script = Some((dep.index, build));
-            } else {
-                deps.push((dep.extern_crate_name.clone(), dep.index, !dep.noprelude));
-            }
-        }
+        let script = self.script(index)?;
+        let deps = unit
+            .dependencies
+            .iter()
+            .filter(|dep| self.units[dep.index].mode != "run-custom-build")
+            .map(|dep| (dep.extern_crate_name.clone(), dep.index, !dep.noprelude))
+            .collect::<Vec<_>>();
         let is_std = unit.is_std;
         let mut externs = Vec::new();
         for (name, child, prelude) in deps {
@@ -726,7 +814,17 @@ impl Graph {
                         .env
                         .insert("STD_ENV_ARCH".into(), consts::ARCH.into());
                 }
-                _ => self.build_script(run, script, &root, &mut options, index == self.root)?,
+                _ => self.build_script(
+                    run,
+                    script,
+                    &root,
+                    &mut options,
+                    if index == self.root {
+                        Script::Target
+                    } else {
+                        Script::Dependency
+                    },
+                )?,
             }
         } else if index == self.root && !self.restored {
             self.save_frontend(None)?;
@@ -783,8 +881,9 @@ impl Graph {
         index: usize,
         root: &Path,
         options: &mut Options,
-        target_script: bool,
+        mode: Script,
     ) -> Result<(), String> {
+        let target_script = matches!(mode, Script::Target);
         let package = &options.env["CARGO_PKG_NAME"];
         let out = self.out.join("build").join(format!("{package}-{run}"));
         fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -793,6 +892,9 @@ impl Graph {
         let registry = self.units[run].pkg_id.starts_with("registry+");
         let text = if let Some(output) = self.frontend.scripts.get(&run) {
             output.clone()
+        } else if let Some(job) = self.pending.remove(&run) {
+            job.join()
+                .map_err(|_| format!("{package} build script worker stopped"))??
         } else if registry
             && let Ok(text) = fs::read_to_string(&cache)
             && fs::read_to_string(&stamp).is_ok_and(|s| s == self.script_stamp(root, &text))
@@ -843,9 +945,7 @@ impl Graph {
                     "1",
                 );
             }
-            let start = std::time::Instant::now();
-            let result = cmd
-                .current_dir(root)
+            cmd.current_dir(root)
                 .envs(&options.env)
                 .envs(vars)
                 .env("RUSTC", env::current_exe().map_err(|e| e.to_string())?)
@@ -862,24 +962,40 @@ impl Graph {
                         .to_string(),
                 )
                 .env("CARGO_ENCODED_RUSTFLAGS", "")
-                .env("OUT_DIR", &out)
-                .output()
-                .map_err(|e| format!("{}: {e}", exe.display()))?;
-            if env::var_os("RUSHC_TIMINGS").is_some() {
-                eprintln!(
-                    "   Ran {package} build script in {:.3}s",
-                    start.elapsed().as_secs_f64()
-                );
+                .env("OUT_DIR", &out);
+            let package = package.clone();
+            let mut execute = move || {
+                let start = std::time::Instant::now();
+                let result = cmd
+                    .output()
+                    .map_err(|e| format!("{}: {e}", exe.display()))?;
+                if env::var_os("RUSHC_TIMINGS").is_some() {
+                    eprintln!(
+                        "   Ran {package} build script in {:.3}s",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+                if !result.status.success() {
+                    return Err(format!(
+                        "{package} build script {}: {}",
+                        result.status,
+                        String::from_utf8_lossy(&result.stderr)
+                    ));
+                }
+                String::from_utf8(result.stdout).map_err(|e| e.to_string())
+            };
+            if matches!(mode, Script::Prefetch) {
+                let job = std::thread::Builder::new()
+                    .spawn(execute)
+                    .map_err(|e| e.to_string())?;
+                self.pending.insert(run, job);
+                return Ok(());
             }
-            if !result.status.success() {
-                return Err(format!(
-                    "{package} build script {}: {}",
-                    result.status,
-                    String::from_utf8_lossy(&result.stderr)
-                ));
-            }
-            String::from_utf8(result.stdout).map_err(|e| e.to_string())?
+            execute()?
         };
+        if matches!(mode, Script::Prefetch) {
+            return Ok(());
+        }
         let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
         let links = manifest
             .lines()
