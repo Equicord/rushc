@@ -851,6 +851,26 @@ impl Function {
                 };
                 let folded = match inst {
                     Inst::Copy { out, value } => bits(value).map(|n| (out, n)),
+                    Inst::Compare {
+                        out,
+                        ty,
+                        cond,
+                        left,
+                        right,
+                    } if ty.is_int() => bits(left).zip(bits(right)).and_then(|(a, b)| {
+                        let mask = u64::MAX >> (64 - ty.bytes() * 8);
+                        let (a, b) = (a & mask, b & mask);
+                        let result = match cond {
+                            Cond::Eq => a == b,
+                            Cond::Ne => a != b,
+                            Cond::LtUnsigned => a < b,
+                            Cond::LeUnsigned => a <= b,
+                            Cond::GtUnsigned => a > b,
+                            Cond::GeUnsigned => a >= b,
+                            _ => return None,
+                        };
+                        Some((out, u64::from(result)))
+                    }),
                     Inst::Binary {
                         out,
                         left,

@@ -5,6 +5,7 @@ pub struct Leaf {
     signature: Signature,
     ops: Vec<(Inst, Type)>,
     result: Value,
+    second: Option<Value>,
 }
 
 impl Value {
@@ -73,7 +74,7 @@ impl Function {
             || self.regs.len() > 64
             || self.features.0 != 0
             || sig.convention != Convention::Rust
-            || sig.results.len() != 1
+            || !(1..=2).contains(&sig.results.len())
             || sig.params.iter().any(|p| p.pass != Pass::Direct)
         {
             return None;
@@ -144,7 +145,7 @@ impl Function {
                         } = ops[i].0
                     {
                         if bit == 0 { no } else { yes }
-                    } else if branch.is_none() && no as usize > at {
+                    } else if branch.is_none() && sig.results.len() == 1 && no as usize > at {
                         branch = Some((test, no, regs));
                         yes
                     } else {
@@ -152,8 +153,13 @@ impl Function {
                     }
                 }
                 Terminator::Return(list) => {
-                    let mut result = self.values[list.start as usize];
+                    let results = &self.values[list.range()];
+                    let mut result = results[0];
                     result.remap(&regs)?;
+                    let mut second = results.get(1).copied();
+                    if let Some(value) = &mut second {
+                        value.remap(&regs)?;
+                    }
                     if let Some((test, no, saved)) = branch {
                         let Some(yes) = first else {
                             first = Some(result);
@@ -177,6 +183,7 @@ impl Function {
                         signature: sig.clone(),
                         ops,
                         result,
+                        second,
                     });
                 }
                 _ => return None,
@@ -204,10 +211,11 @@ impl Function {
             if self.signatures[signature as usize] != f.signature {
                 return None;
             }
-            let [Value::Reg(out)] = self.values[results.range()] else {
-                return None;
-            };
-            Some((f, args, out))
+            match self.values[results.range()] {
+                [Value::Reg(out)] => Some((f, args, out, None)),
+                [Value::Reg(out), Value::Reg(other)] => Some((f, args, out, Some(other))),
+                _ => None,
+            }
         };
         if !self.insts.iter().any(|i| callee(i).is_some()) {
             return;
@@ -218,7 +226,7 @@ impl Function {
         for block in &mut self.blocks {
             let start = self.insts.len() as u32;
             for inst in &original[block.range()] {
-                let Some((f, args, out)) = callee(inst) else {
+                let Some((f, args, out, other)) = callee(inst) else {
                     self.insts.push(*inst);
                     continue;
                 };
@@ -244,36 +252,103 @@ impl Function {
                 }
                 let mut value = f.result;
                 value.remap(&regs).unwrap();
+                if let Some((mut second, other)) = f.second.zip(other) {
+                    second.remap(&regs).unwrap();
+                    if second == Value::Reg(out) {
+                        let temp = self.regs.len() as Reg;
+                        self.regs.push(self.regs[out as usize]);
+                        self.insts.push(Inst::Copy {
+                            out: temp,
+                            value: second,
+                        });
+                        second = Value::Reg(temp);
+                    }
+                    self.insts.push(Inst::Copy { out, value });
+                    self.insts.push(Inst::Copy {
+                        out: other,
+                        value: second,
+                    });
+                    continue;
+                }
                 self.insts.push(Inst::Copy { out, value });
             }
             block.insts = start..self.insts.len() as u32;
         }
     }
 
+    pub fn fold_stack_addresses(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut uses = vec![0; self.regs.len()];
+        let mut count = |r: Reg| uses[r as usize] += 1;
+        for inst in &self.insts {
+            self.uses(inst, &mut count);
+        }
+        for block in &self.blocks {
+            self.end_uses(&block.terminator, &mut count);
+        }
+        let mut defined = vec![None; self.regs.len()];
+        let mut remove = vec![false; self.insts.len()];
+        for block in &self.blocks {
+            for i in block.range() {
+                let mut inst = self.insts[i];
+                if let Inst::Load { addr, .. } | Inst::Store { addr, .. } = &mut inst
+                    && let Base::Reg(r) = addr.base
+                    && uses[r as usize] == 1
+                    && let Some(at) = defined[r as usize]
+                    && block.range().contains(&at)
+                    && let Inst::Address {
+                        addr:
+                            Addr {
+                                base: Base::Slot(slot),
+                                index: None,
+                                offset,
+                            },
+                        ..
+                    } = self.insts[at]
+                    && let Some(offset) = offset.checked_add(addr.offset)
+                {
+                    addr.base = Base::Slot(slot);
+                    addr.offset = offset;
+                    remove[at] = true;
+                    self.insts[i] = inst;
+                }
+                self.defs(&inst, |r| defined[r as usize] = Some(i));
+            }
+        }
+        if !remove.contains(&true) {
+            return;
+        }
+        let original = std::mem::take(&mut self.insts);
+        self.insts.reserve(original.len());
+        for block in &mut self.blocks {
+            let start = self.insts.len() as u32;
+            self.insts
+                .extend(block.range().filter(|&i| !remove[i]).map(|i| original[i]));
+            block.insts = start..self.insts.len() as u32;
+        }
+        self.promote_slots();
+    }
+
     pub fn promote_slots(&mut self) {
         if self.slots.is_empty() {
             return;
         }
-        let mut slots: Vec<_> = self
-            .slots
-            .iter()
-            .map(|slot| match slot.size {
-                1 => Some(Type::I8),
-                2 => Some(Type::I16),
-                4 => Some(Type::I32),
-                8 | 16 => Some(Type::I64),
-                _ => None,
-            })
-            .collect();
+        let mut widths = vec![0; self.slots.len()];
         let mut access = |addr: Addr, size| {
-            if let Base::Slot(id) = addr.base
-                && let Some(ty) = slots[id as usize]
-                && (addr.index.is_some()
-                    || size != ty.bytes()
-                    || !(addr.offset == 0
-                        || addr.offset == 8 && self.slots[id as usize].size == 16))
+            let Base::Slot(id) = addr.base else { return };
+            let width = &mut widths[id as usize];
+            let bytes = self.slots[id as usize].size;
+            if matches!(size, 1 | 2 | 4 | 8)
+                && (*width == 0 || *width == size)
+                && addr.index.is_none()
+                && (bytes == size && addr.offset == 0
+                    || bytes == 2 * size && (addr.offset == 0 || addr.offset == size as i32))
             {
-                slots[id as usize] = None;
+                *width = size;
+            } else {
+                *width = u32::MAX;
             }
         };
         for inst in &self.insts {
@@ -307,14 +382,20 @@ impl Function {
                 _ => {}
             }
         }
-        let regs: Vec<_> = slots
+        let regs: Vec<_> = widths
             .into_iter()
             .zip(&mut self.slots)
-            .map(|(ty, slot)| {
-                let ty = ty?;
+            .map(|(width, slot)| {
+                let ty = match width {
+                    1 => Type::I8,
+                    2 => Type::I16,
+                    4 => Type::I32,
+                    8 => Type::I64,
+                    _ => return None,
+                };
                 let reg = self.regs.len() as Reg;
                 self.regs.push(ty);
-                if slot.size == 16 {
+                if slot.size == 2 * width {
                     self.regs.push(ty);
                 }
                 *slot = Slot { size: 0, align: 1 };
@@ -322,7 +403,7 @@ impl Function {
             })
             .collect();
         let reg = |addr: Addr| match addr.base {
-            Base::Slot(id) => regs[id as usize].map(|r| r + u32::from(addr.offset == 8)),
+            Base::Slot(id) => regs[id as usize].map(|r| r + u32::from(addr.offset != 0)),
             _ => None,
         };
         for inst in &mut self.insts {

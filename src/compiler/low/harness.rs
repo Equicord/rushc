@@ -91,6 +91,62 @@ fn mounted(path: &Path) -> String {
 }
 
 #[test]
+fn inline_pair_with_overlapping_results() {
+    let param = Param {
+        ty: Type::I32,
+        pass: Pass::Direct,
+        extend: Extend::None,
+    };
+    let pair = List { start: 0, len: 2 };
+    let mut function = Function {
+        signature: 0,
+        features: Features(0),
+        params: vec![0, 1],
+        regs: vec![Type::I32; 2],
+        slots: vec![],
+        blocks: vec![Block {
+            terminator: Terminator::Return(pair),
+            ..Block::default()
+        }],
+        pads: vec![],
+        insts: vec![],
+        values: vec![Value::Reg(1), Value::Reg(0)],
+        cases: vec![],
+        bytes: vec![],
+        signatures: vec![Signature {
+            convention: Convention::Rust,
+            params: vec![param; 2],
+            results: vec![param; 2],
+            fixed: None,
+        }],
+        asms: vec![],
+        frame: FrameUse::Normal,
+    };
+    let leaf = function.leaf().unwrap();
+    function.values.reverse();
+    function.insts.push(Inst::Call {
+        callee: Callee::Symbol(1),
+        signature: 0,
+        args: pair,
+        results: pair,
+        unwind: None,
+    });
+    function.blocks[0].insts = 0..1;
+    function.inline_leaves(&[(1, leaf)].into_iter().collect());
+    function.check().unwrap();
+    let program = interpret::Program {
+        functions: vec![function],
+        ..Default::default()
+    };
+    let mut machine = Machine::new(&program, &[]);
+    let mut a = [0; 8];
+    let mut b = [0; 8];
+    a[0] = 11;
+    b[0] = 22;
+    assert_eq!(machine.call(0, &[a, b]), Some(vec![b, a]));
+}
+
+#[test]
 fn release_optimizations_preserve_results() {
     let options = Options {
         os: Os::Linux,
@@ -116,6 +172,7 @@ fn release_optimizations_preserve_results() {
             promoted |= function.regs.len() != regs;
             let insts = function.insts.clone();
             function.fold_constants();
+            function.fold_stack_addresses();
             function.check().unwrap();
             folded_constants |= function.insts != insts;
         }

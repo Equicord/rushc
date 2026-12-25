@@ -717,6 +717,7 @@ fn main() -> i32 {{
             if a == b { a - b } else { a + b }
         }
         pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
+        pub fn flip(a: i32, b: i32) -> (i32, i32) { (b, a) }
         pub fn read(value: *const i32) -> i32 {
             if value.is_null() { 0 } else { unsafe { *value } }
         }
@@ -782,6 +783,11 @@ fn main() -> i32 {{
             let mut pair = (std::hint::black_box(8usize), 9usize);
             std::mem::swap(&mut pair.0, &mut pair.1);
             let n = pair.0 as i32;
+            let (a, b) = numbers::flip(n, pair.1 as i32);
+            assert_eq!((a, b), (8, 9));
+            assert!(core::intrinsics::likely(a < b));
+            assert!(!core::intrinsics::unlikely(a > b));
+            unsafe { core::intrinsics::assume(a != b) };
             assert_eq!(numbers::sum(n, n), 2);
             assert_eq!(numbers::read(std::ptr::null()), 0);
             assert_eq!(numbers::read(&n), 9);

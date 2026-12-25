@@ -1362,6 +1362,7 @@ pub fn generate(
         while callers.last().is_some_and(|c| c.0 == module.pending.len()) {
             let (_, symbol, mut function, name, defer, source) = callers.pop().unwrap();
             function.inline_leaves(&leaves);
+            function.fold_stack_addresses();
             let types = &module.program.solver.types;
             if let Source::Item(item) = source
                 && types.crate_of(item) != module.program.krate
@@ -5005,7 +5006,14 @@ ret"
                                             call.next.ok_or("missing call successor")?,
                                         ));
                                     }
-                                    ("black_box", [arg]) => Some(Rvalue::Use(arg.clone())),
+                                    ("black_box" | "likely" | "unlikely", [arg]) => {
+                                        Some(Rvalue::Use(arg.clone()))
+                                    }
+                                    ("assume", [_]) if self.release => {
+                                        return Ok(Terminator::Jump(
+                                            call.next.ok_or("missing call successor")?,
+                                        ));
+                                    }
                                     ("volatile_load" | "volatile_store", [ptr, ..]) => {
                                         let value = self.operand(ptr)?.0;
                                         let base = self.materialize(value, Type::I64);
