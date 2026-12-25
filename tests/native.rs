@@ -199,7 +199,13 @@ fn main() {
     COUNTER.store(4, Ordering::Release);
     assert!(COUNTER.load(Ordering::Acquire) == 4);
     #[cfg(target_arch="aarch64")]
-    unsafe { core::arch::aarch64::__isb(core::arch::aarch64::SY); }
+    unsafe {
+        use core::arch::aarch64::{__isb, SY, vcgez_s8};
+        __isb(SY);
+        let bytes = [-128i8, -1, 0, 1, 127, 0, 2, -2];
+        let mask: [u8; 8] = core::mem::transmute(vcgez_s8(core::mem::transmute(bytes)));
+        assert!(mask[0] == 0 && mask[1] == 0 && mask[2] == 255 && mask[4] == 255);
+    }
     assert!(253u8.saturating_add(4) == 255);
     assert!((-124i8).saturating_sub(10) == -128);
     assert!(9i32.cmp(&10).is_lt());

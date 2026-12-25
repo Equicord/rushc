@@ -4614,10 +4614,20 @@ ret"
                                                         "shl" => Binary::Shl,
                                                         "shr" if signed => Binary::ShrSigned,
                                                         "shr" => Binary::ShrUnsigned,
-                                                        "eq" | "lt" | "ne" | "gt" => {
+                                                        "eq" | "lt" | "ne" | "gt" | "ge" => {
+                                                            if matches!(
+                                                                scalar.prim,
+                                                                super::layout::Prim::Float(_)
+                                                            ) {
+                                                                return Err(format!(
+                                                                    "unsupported float simd {name}"
+                                                                ));
+                                                            }
                                                             let cond = match name {
                                                                 "eq" => Cond::Eq,
                                                                 "ne" => Cond::Ne,
+                                                                "ge" if signed => Cond::GeSigned,
+                                                                "ge" => Cond::GeUnsigned,
                                                                 "gt" if signed => Cond::GtSigned,
                                                                 "gt" => Cond::GtUnsigned,
                                                                 _ if signed => Cond::LtSigned,
