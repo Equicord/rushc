@@ -628,6 +628,16 @@ pub fn derive(
                     }
                 }
                 writer.text("}")?;
+                if *name == "cmp::PartialOrd" && !is_struct && filled == 0 && shapes.len() > 1 {
+                    for (method, op) in [("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")] {
+                        writer.text(&format!(
+                            "#[inline] fn {method}(&self, other: &Self) -> bool {{
+                                __derive_crate::intrinsics::discriminant_value(self)
+                                {op} __derive_crate::intrinsics::discriminant_value(other)
+                            }}"
+                        ))?;
+                    }
+                }
             }
             "hash::Hash" => {
                 writer.text(

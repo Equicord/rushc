@@ -82,6 +82,7 @@ struct Module<'a, 's> {
 struct Lower<'a, 'b, 's> {
     module: &'a mut Module<'b, 's>,
     body: &'a mir::Body,
+    release: bool,
     args: Args,
     locals: Vec<(Home, Ty)>,
     conditional_drops: Vec<(Inst, u32)>,
@@ -187,15 +188,16 @@ impl Module<'_, '_> {
         }
         if convention == Convention::Rust {
             if let TyKind::Adt(item, _) = *ty.kind()
-                && self.program.options(item).transparent
+                && (self.program.options(item).transparent
+                    || matches!(self.program.solver.types.kind(item), ItemKind::Enum(..)))
                 && let Repr::Scalar(scalar) = self
                     .program
                     .layout(ty)
                     .map_err(|e| format!("ABI layout: {e:?}"))?
                     .repr
-                && scalar.prim == Prim::Pointer
+                && matches!(scalar.prim, Prim::Int(..) | Prim::Pointer)
             {
-                return Ok(Some(Ty::USIZE()));
+                return Ok(tag_type(scalar.size()).ok());
             }
             return Ok(None);
         }
@@ -1431,6 +1433,7 @@ impl<'a, 's> Module<'a, 's> {
         let mut lower = Lower {
             module: self,
             body,
+            release,
             args,
             locals: Vec::with_capacity(body.vars.len()),
             conditional_drops: Vec::new(),
@@ -3417,7 +3420,10 @@ ret"
             _ => {}
         }
         let machine = self.module.scalar(ty)?;
-        let out = self.reg(machine);
+        let out = match dest {
+            Home::Reg(reg) if self.release => reg,
+            _ => self.reg(machine),
+        };
         let inst = match value {
             Rvalue::ThreadLocal(item) => Inst::ThreadLocal {
                 out,
@@ -3832,6 +3838,16 @@ ret"
                 let (value, ty) = self.operand(value)?;
                 let machine = self.module.scalar(ty)?;
                 let value = self.materialize(value, machine);
+                if ty == Ty::BOOL()
+                    && let [(bit @ 0..=1, to)] = cases.as_slice()
+                {
+                    let (yes, no) = if *bit == 0 {
+                        (*otherwise, *to)
+                    } else {
+                        (*to, *otherwise)
+                    };
+                    return Ok(Terminator::Test { value, yes, no });
+                }
                 let list = List {
                     start: self.function.cases.len() as u32,
                     len: cases.len() as u32,
@@ -4178,6 +4194,19 @@ ret"
                                 return Ok(Terminator::Trap);
                             }
                             let path = self.module.program.solver.types.path_text(item);
+                            if self.release
+                                && matches!(
+                                    path.as_str(),
+                                    "core::intrinsics::ub_checks"
+                                        | "core::ub_checks::check_language_ub"
+                                )
+                            {
+                                let (dest, ty) = self.place(&call.dest)?;
+                                self.write(dest, ty, Value::Bits(0))?;
+                                return Ok(Terminator::Jump(
+                                    call.next.ok_or("missing call successor")?,
+                                ));
+                            }
                             if let Some((_, name)) = path.rsplit_once("::")
                                 && name.starts_with("__rust_")
                                 && self
@@ -5544,8 +5573,15 @@ ret"
                         && (sig.convention != Convention::Rust
                             || self.module.register_type(ty, sig.convention)?.is_some())
                     {
-                        let storage = self.storage(ty)?;
-                        self.assign_to(storage, ty, &Rvalue::Use(arg.clone()))?;
+                        let storage = if sig.convention == Convention::Rust
+                            && let Operand::Copy(place) | Operand::Move(place) = arg
+                        {
+                            self.place(place)?.0
+                        } else {
+                            let storage = self.storage(ty)?;
+                            self.assign_to(storage, ty, &Rvalue::Use(arg.clone()))?;
+                            storage
+                        };
                         if self.module.integer_pair(ty, sig.convention) {
                             values.push(Value::Reg(self.read(storage, Ty::USIZE())?));
                             values.push(Value::Reg(

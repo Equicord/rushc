@@ -41,7 +41,8 @@ const TOTAL: u32 = {
 
 struct Point { x: i32, y: i32 }
 enum Pick { One(i32), Both(Point), None }
-enum Offset { Before = -5, After = 13 }
+#[derive(PartialEq, PartialOrd)]
+enum Offset { After = 13, Before = -5 }
 enum Byte { Low = 1, High = 255 }
 static DEFAULT: i32 = 7;
 const ORIGIN: Point = Point { x: 0, y: 9 };
@@ -159,6 +160,8 @@ fn main() {
         assert!(offset as isize == expected);
     }
     assert!(Byte::Low as usize == 1 && Byte::High as usize == 255);
+    assert!(Offset::Before < Offset::After && Offset::After > Offset::Before);
+    assert!(Offset::Before <= Offset::Before && Offset::After >= Offset::After);
     let p = Point { x: Local::new(), y: 1 };
     let ptr = &p.x as *const i32;
     assert!(ptr.cast::<u8>().wrapping_add(3).mask(!3) == ptr.cast::<u8>());
@@ -333,6 +336,11 @@ pub fn array_result(f: fn(usize) -> [usize; 3], x: usize) -> [usize; 3] {
     [c, a, b]
 }
 
+#[repr(u16)]
+pub enum Code { First = 5, Last = 60000 }
+#[unsafe(no_mangle)]
+pub fn relay_code(f: fn(Code) -> Code, value: Code) -> Code { f(value) }
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cast_wide(x: f64, signed: bool, high: bool) -> u64 {
     let bits = if signed { (x as i128) as u128 } else { x as u128 };
@@ -384,7 +392,10 @@ struct Pair(i64, i64);
 extern "C" fn swap(x: Pair) -> Pair { Pair(x.1, x.0) }
 extern "C" fn reverse(x: Triple) -> Triple { Triple(x.2, x.1, x.0) }
 fn measure(i: u8, s: &str) -> (*const u8, usize) { (s.as_ptr(), s.len() + i as usize) }
+#[repr(u16)]
+enum Code { First = 5, Last = 60000 }
 unsafe extern "Rust" {
+    fn relay_code(f: fn(Code) -> Code, value: Code) -> Code;
     fn relay(f: fn(u8, &str) -> (*const u8, usize), i: u8, s: &str, extra: usize) -> (*const u8, usize);
     fn flags(f: fn(usize, usize, usize) -> (bool, bool), a: usize, b: usize, c: usize) -> (bool, bool);
     fn mixed(a: f64, b: u32) -> (f64, u32);
@@ -416,6 +427,7 @@ fn main() {
     assert_eq!(unsafe { reorder(|| (3.5, 19)) }, (19, 3.5));
     assert_eq!(unsafe { swap_floats(|| (-1.5, 2.75)) }, (2.75, -1.5));
     assert_eq!(unsafe { array_result(|x| [x, x + 1, x + 2], 7) }, [9, 7, 8]);
+    assert_eq!(unsafe { relay_code(|x| match x { Code::Last => Code::First, _ => Code::Last }, Code::Last) } as u16, 5);
     let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
     assert_eq!((y.0, y.1, y.2), (5, 3, 16));
     let p = unsafe { combine(Pair(2, 5), Pair(7, 11), swap) };
@@ -759,6 +771,7 @@ fn main() -> i32 {{
         r#"fn increment(x: u8) -> u8 { x + 1 }
         fn main() -> i32 {
             assert!(!cfg!(debug_assertions));
+            assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
             assert_eq!(std::env::args_os().nth(1).unwrap(), "two words");
             19
