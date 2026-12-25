@@ -261,7 +261,9 @@ fn link_object(
             }
         }));
         if cfg!(target_env = "msvc") {
-            cc.arg(format!("--target={}", host()?)).arg("-fuse-ld=lld");
+            cc.arg(format!("--target={}", host()?))
+                .arg("-fuse-ld=lld")
+                .arg("--rtlib=compiler-rt");
         }
         if shared {
             cc.arg("-shared");
