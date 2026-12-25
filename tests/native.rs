@@ -779,6 +779,29 @@ fn main() -> i32 {{
             assert!(!cfg!(debug_assertions));
             assert!(!core::intrinsics::ub_checks());
             assert_eq!(increment(255), 0);
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use core::arch::x86_64::*;
+                let a = std::hint::black_box([0x80u8, 1, 0, 0xff, 0, 0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0xff]);
+                let x = _mm_loadu_si128(a.as_ptr().cast());
+                let y = _mm_cmpeq_epi8(x, _mm_set1_epi8(1));
+                assert_eq!(_mm_movemask_epi8(x), 0x8209);
+                assert_eq!(_mm_movemask_epi8(_mm_or_si128(x, y)), 0x830b);
+                assert_eq!(_mm_movemask_epi8(_mm_and_si128(x, y)), 0);
+                assert_eq!(_mm_movemask_epi8(_mm_and_si128(x, x)), 0x8209);
+                if std::is_x86_feature_detected!("avx2") {
+                    let mut bytes = [0u8; 32];
+                    bytes[1] = 0x80;
+                    bytes[16] = 1;
+                    bytes[31] = 0x80;
+                    let x = _mm256_loadu_si256(bytes.as_ptr().cast());
+                    let y = _mm256_cmpeq_epi8(x, _mm256_set1_epi8(1));
+                    assert_eq!(_mm256_movemask_epi8(x) as u32, 0x80000002);
+                    assert_eq!(_mm256_movemask_epi8(_mm256_or_si256(x, y)) as u32, 0x80010002);
+                    assert_eq!(_mm256_movemask_epi8(_mm256_and_si256(x, y)), 0);
+                    assert_eq!(_mm256_movemask_epi8(_mm256_and_si256(x, x)) as u32, 0x80000002);
+                }
+            }
             assert_eq!(std::env::args_os().nth(1).unwrap(), "two words");
             let mut pair = (std::hint::black_box(8usize), 9usize);
             std::mem::swap(&mut pair.0, &mut pair.1);

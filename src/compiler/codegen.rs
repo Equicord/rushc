@@ -2167,6 +2167,48 @@ impl Lower<'_, '_, '_> {
         }
     }
 
+    fn vector_chunks(&mut self, operand: &Operand, count: usize) -> Result<[Reg; 2]> {
+        let (home, ty) = match operand {
+            Operand::Move(place) | Operand::Copy(place) => self.place(place)?,
+            Operand::Const(c) => {
+                let ty = self.concrete(c.ty);
+                let home = self.storage(ty)?;
+                self.assign_to(home, ty, &Rvalue::Use(operand.clone()))?;
+                (home, ty)
+            }
+        };
+        if self.layout(ty)?.size != count as u64 * 16 {
+            return Err("unexpected vector size".into());
+        }
+        self.load_chunks(home, count)
+    }
+
+    fn load_chunks(&mut self, home: Home, count: usize) -> Result<[Reg; 2]> {
+        let mut chunks = [0; 2];
+        for (i, chunk) in chunks[..count].iter_mut().enumerate() {
+            let Home::Mem(addr) = self.offset(home, i as u64 * 16)? else {
+                return Err("expected a vector address".into());
+            };
+            *chunk = self.reg(Type::V128);
+            self.function.insts.push(Inst::Load {
+                out: *chunk,
+                addr,
+                volatile: false,
+            });
+        }
+        Ok(chunks)
+    }
+
+    fn byte_mask(&mut self, value: Reg) -> Value {
+        let out = self.reg(Type::I32);
+        self.function.insts.push(Inst::Bitmask {
+            lane: low::Lane::I8,
+            out,
+            value,
+        });
+        Value::Reg(out)
+    }
+
     fn lanes(&mut self, operand: &Operand, ty: Ty, lane: Ty, count: u64) -> Result<Vec<Value>> {
         let storage = self.storage(ty)?;
         self.assign_to(storage, ty, &Rvalue::Use(operand.clone()))?;
@@ -4258,6 +4300,119 @@ ret"
                                     selected.func = mir::fn_constant(allocator, Args::empty());
                                     return self.end(&End::Call(selected), span);
                                 }
+                            }
+                            if self.release
+                                && let Some((
+                                    "core::core_arch::x86::sse2"
+                                    | "core::core_arch::x86::avx"
+                                    | "core::core_arch::x86::avx2",
+                                    name,
+                                )) = path.rsplit_once("::")
+                                && let Some((op, count)) = name
+                                    .strip_prefix("_mm256_")
+                                    .map(|s| (s, 2))
+                                    .or_else(|| name.strip_prefix("_mm_").map(|s| (s, 1)))
+                                && matches!(
+                                    op,
+                                    "movemask_epi8"
+                                        | "cmpeq_epi8"
+                                        | "set1_epi8"
+                                        | "load_si128"
+                                        | "loadu_si128"
+                                        | "load_si256"
+                                        | "loadu_si256"
+                                        | "or_si128"
+                                        | "or_si256"
+                                        | "and_si128"
+                                        | "and_si256"
+                                )
+                            {
+                                let (dest, result) = self.place(&call.dest)?;
+                                let lane = low::Lane::I8;
+                                let chunks = match (op, call.args.as_slice()) {
+                                    ("movemask_epi8", [arg]) => {
+                                        let a = self.vector_chunks(arg, count)?;
+                                        let mut mask = self.byte_mask(a[0]);
+                                        if count == 2 {
+                                            let hi = self.byte_mask(a[1]);
+                                            let hi = self.binary(
+                                                Binary::Shl,
+                                                Type::I32,
+                                                hi,
+                                                Value::Bits(16),
+                                            );
+                                            mask = self.binary(Binary::Or, Type::I32, mask, hi);
+                                        }
+                                        self.write(dest, result, mask)?;
+                                        return Ok(Terminator::Jump(
+                                            call.next.ok_or("missing call successor")?,
+                                        ));
+                                    }
+                                    ("set1_epi8", [arg]) => {
+                                        let byte = self.operand(arg)?.0;
+                                        let value = self.materialize(byte, Type::I8);
+                                        let out = self.reg(Type::V128);
+                                        self.function.insts.push(Inst::Splat { lane, out, value });
+                                        [out; 2]
+                                    }
+                                    (_, [arg]) => {
+                                        let ptr = self.operand(arg)?.0;
+                                        let addr = Addr {
+                                            base: Base::Reg(self.materialize(ptr, Type::I64)),
+                                            index: None,
+                                            offset: 0,
+                                        };
+                                        self.load_chunks(Home::Mem(addr), count)?
+                                    }
+                                    (_, [a, b]) => {
+                                        let a = self.vector_chunks(a, count)?;
+                                        let b = self.vector_chunks(b, count)?;
+                                        let mut chunks = [0; 2];
+                                        for i in 0..count {
+                                            let (left, right) = (a[i], b[i]);
+                                            let out = self.reg(Type::V128);
+                                            self.function.insts.push(if op == "cmpeq_epi8" {
+                                                Inst::VectorCompare {
+                                                    cond: Cond::Eq,
+                                                    lane,
+                                                    out,
+                                                    left,
+                                                    right,
+                                                }
+                                            } else {
+                                                let op = if op.starts_with("and_") {
+                                                    Binary::And
+                                                } else {
+                                                    Binary::Or
+                                                };
+                                                Inst::VectorBinary {
+                                                    op,
+                                                    lane,
+                                                    out,
+                                                    left,
+                                                    right,
+                                                }
+                                            });
+                                            chunks[i] = out;
+                                        }
+                                        chunks
+                                    }
+                                    _ => return Err(format!("invalid operands for {name}")),
+                                };
+                                for (i, &reg) in chunks[..count].iter().enumerate() {
+                                    let Home::Mem(addr) = self.offset(dest, i as u64 * 16)? else {
+                                        return Err("expected a vector destination".into());
+                                    };
+                                    self.function.insts.push(Inst::Store {
+                                        ty: Type::V128,
+                                        addr,
+                                        value: Value::Reg(reg),
+                                        volatile: false,
+                                    });
+                                }
+                                return Ok(Terminator::Jump(
+                                    call.next.ok_or("missing call successor")?,
+                                ));
                             }
                             if path.starts_with("core::core_arch::x86::")
                                 && let Some((_, name)) = path.rsplit_once("::")
