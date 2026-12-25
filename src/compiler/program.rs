@@ -1115,13 +1115,20 @@ impl<'s> Program<'s> {
                                 ConstValue::Tree(0, Box::new([])),
                             )))
                         }
-                        ("core::intrinsics::type_id", []) => {
+                        (
+                            "core::intrinsics::type_id" | "core::intrinsics::reflection::type_id",
+                            [],
+                        ) => {
                             self.used_type_id = true;
                             let target = strip(self.normal(params[0].ty()));
                             let to = subst(body.vars[call.dest.var as usize].ty, &args);
                             Local::from_const(self.unpack_bits(to, target.id() as u128 + 1)?)?
                         }
-                        ("core::intrinsics::type_name", []) => {
+                        (
+                            "core::intrinsics::type_name"
+                            | "core::intrinsics::reflection::type_name",
+                            [],
+                        ) => {
                             let target = self.normal(params[0].ty());
                             let name = self.solver.types.show(target, &[]);
                             let to = subst(body.vars[call.dest.var as usize].ty, &args);

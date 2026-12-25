@@ -569,6 +569,7 @@ fn main() {
     assert_eq!(format!("{:?}", Fields { x: 3, y: 4 }), "Fields { x: 3, y: 4 }");
     assert_eq!(format!("{:?}", Row(1, 2, 3, 4, 5, 6)), "Row(1, 2, 3, 4, 5, 6)");
     assert_eq!(std::mem::offset_of!(Fields, y), 4);
+    assert_eq!(std::any::type_name::<u32>(), "u32");
     let out = std::env::var("OUT_DIR").unwrap();
     let file = std::path::Path::new(&out).join("value.rs");
     std::fs::write(&file, "42").unwrap();
