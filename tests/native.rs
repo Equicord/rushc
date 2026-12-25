@@ -189,6 +189,8 @@ fn main() {
     assert!(COUNTER.compare_exchange(14, 17, Ordering::SeqCst, Ordering::Acquire).is_ok());
     COUNTER.store(4, Ordering::Release);
     assert!(COUNTER.load(Ordering::Acquire) == 4);
+    #[cfg(target_arch="aarch64")]
+    unsafe { core::arch::aarch64::__isb(core::arch::aarch64::SY); }
     assert!(253u8.saturating_add(4) == 255);
     assert!((-124i8).saturating_sub(10) == -128);
     assert!(9i32.cmp(&10).is_lt());

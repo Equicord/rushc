@@ -4340,6 +4340,14 @@ ret"
                                     call.next.ok_or("missing call successor")?,
                                 ));
                             }
+                            if self.module.target.arch == object::Arch::Arm64
+                                && path == "core::core_arch::arm_shared::barrier::isb"
+                            {
+                                self.helper("rushc_isb", Some("isb\nret"), &[], Ty::UNIT())?;
+                                return Ok(Terminator::Jump(
+                                    call.next.ok_or("missing call successor")?,
+                                ));
+                            }
                             if path == "core::intrinsics::const_eval_select" {
                                 let [tuple, _, runtime] = &call.args[..] else {
                                     return Err("invalid const_eval_select arguments".into());
