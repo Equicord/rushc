@@ -44,31 +44,14 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --test native -- --ignored
       - run: cargo run --locked -- run -- --version
-      - run: cargo run --locked -- release
-      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+      - name: Package Rushc
         shell: bash
-        run: |
-          root=$(rustc --print sysroot | tr '\\' '/')
-          exe=
-          if [[ "$RUNNER_OS" == Windows ]]; then exe=.exe; fi
-          mkdir -p bundle/bin bundle/lib/rustlib/src/rust bundle/share/doc/rust
-          cp LICENSE README.md bundle/
-          cp "target/release/rushc$exe" "$root/bin/cargo$exe" bundle/bin/
-          cp -R "$root/lib/rustlib/src/rust/library" bundle/lib/rustlib/src/rust/
-          cp -R "$root/share/doc/cargo" bundle/share/doc/
-          cp -R "$root/share/doc/rust/"{licenses,COPYRIGHT-library.html} bundle/share/doc/rust/
-          tar -czf rushc-${{ matrix.target }}.tar.gz -C bundle .
-      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: rushc-${{ matrix.target }}
-          path: rushc-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
+        run: bash scripts/package.sh ${{ matrix.target }}
       - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Equicord/Equicord-2
-          ref: fb41c8175dc743a110800617f4cda4317dcdf439
+          ref: f1d2ac84d3c991cd74c605198e15e7a15bd1eb69
           path: equicord
           persist-credentials: false
       - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -79,25 +62,65 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-      - name: Build Equicord with the packaged compiler
+      - name: Install the archive and test Equicord plugins
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 30
         working-directory: equicord
         shell: bash
         run: |
-          mkdir ../installed
-          tar -xzf ../rushc-${{ matrix.target }}.tar.gz -C ../installed
+          archive=../target/rushc-${{ matrix.target }}.tar.gz
           pnpm --dir plugins install --frozen-lockfile
           pnpm --dir plugins run bundle
           mkdir -p crates/equicord-loader/src/bin
           cp ../tests/fixtures/plugins.rs crates/equicord-loader/src/bin/plugin-smoke.rs
-          export RUSTC=missing-rustc
-          ../installed/bin/rushc native --manifest-path Cargo.toml --locked --release
+          cp ../tests/fixtures/host.js crates/equicord-loader/src/bin/
+          if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH"; fi
+          node ../tests/package.mjs "$archive" --release
           target/rushc-native/release/plugin-smoke
-          ../installed/bin/rushc native --manifest-path Cargo.toml --locked --release --offline 2>&1 | tee rebuild.log
+          node ../tests/package.mjs "$archive" --release --offline 2>&1 | tee rebuild.log
           test "$(grep -c 'Fresh ' rebuild.log)" = 3
+      - name: Check idle loader startup on Windows
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        working-directory: equicord
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:EQUICORD_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+          $env:DISCORD_DESKTOP_CRASH_REPORTER = '1'
+          $log = Join-Path $env:EQUICORD_HOME 'equicord.log'
+          [void][Runtime.InteropServices.NativeLibrary]::Load((Resolve-Path 'target/rushc-native/release/equicord.dll').Path)
+          for ($i = 0; $i -lt 100; $i++) {
+              if ((Test-Path $log) -and (Select-String -Path $log -SimpleMatch 'the loader stays idle' -Quiet)) {
+                  Get-Content $log
+                  exit 0
+              }
+              Start-Sleep -Milliseconds 50
+          }
+          throw 'The loader did not report idle startup'
+      - name: Check idle loader startup on Linux and macOS
+        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        working-directory: equicord
+        shell: bash
+        run: |
+          EQUICORD_HOME=$(mktemp -d)
+          export EQUICORD_HOME
+          export DISCORD_DESKTOP_CRASH_REPORTER=1
+          host="$EQUICORD_HOME/Contents/MacOS/DiscordDevelopment"
+          mkdir -p "$(dirname "$host")"
+          ext=so
+          if [[ "$RUNNER_OS" == macOS ]]; then ext=dylib; fi
+          cc ../tests/fixtures/loader.c -o "$host" -ldl
+          "$host" "$PWD/target/rushc-native/release/libequicord.$ext"
+          grep -Fq 'the loader stays idle' "$EQUICORD_HOME/equicord.log"
+      - if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rushc-${{ matrix.target }}
+          path: target/rushc-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
-  publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [lint, test]
     runs-on: ubuntu-latest
     permissions:
@@ -107,7 +130,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Publish verified archives
+      - name: Check the six archives and generate the Equicord pin
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'rushc-*' --dir archives
           cd archives
@@ -116,10 +139,24 @@ jobs:
           import { createHash } from "crypto";
           import { readdirSync, readFileSync, writeFileSync } from "fs";
           const archives = {};
-          for (const name of readdirSync(".").filter(name => name.endsWith(".tar.gz"))) {
+          const version = process.env.GITHUB_EVENT_NAME === "push" ? process.env.GITHUB_REF_NAME : "v0.0.0-test";
+          if (!/^v[\w.-]+$/.test(version)) throw new Error("Invalid Rushc tag");
+          for (const name of readdirSync(".").filter(name => name.endsWith(".tar.gz")).sort()) {
+              if (!/^rushc-(x86_64|aarch64)-(pc-windows-msvc|apple-darwin|unknown-linux-gnu)\.tar\.gz$/.test(name)) {
+                  throw new Error(`Unexpected archive ${name}`);
+              }
               archives[name] = createHash("sha256").update(readFileSync(name)).digest("hex");
           }
           if (Object.keys(archives).length !== 6) throw new Error("Expected six Rushc archives");
-          writeFileSync("rushc.json", JSON.stringify({ version: process.env.GITHUB_REF_NAME, archives }, null, 2) + "\n");
+          writeFileSync("rushc.json", JSON.stringify({ version, archives }, null, 2) + "\n");
           JS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes rushc.json *.tar.gz
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rushc-pin-preview
+          path: archives/rushc.json
+          if-no-files-found: error
+      - name: Publish verified archives
+        if: github.event_name == 'push'
+        working-directory: archives
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes rushc.json *.tar.gz

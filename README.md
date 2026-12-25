@@ -49,7 +49,9 @@ Workspace mode uses Cargo's unstable unit graph and package metadata. Rushc answ
 
 Building Rushc itself uses rustc. Once built, `rushc native` needs the Rust library sources and, for workspaces, Cargo. It looks for `lib/rustlib/src/rust/library` and `bin/cargo` under `RUSHC_SYSROOT`, then beside a bundled `bin/rushc`, then in the toolchain selected by rustup. To use a local build without installing it, run `cargo build --release --locked` and put `target/release` first on your PATH.
 
-Run the CI workflow manually to test all six archives without publishing. Each runner builds a pinned Equicord checkout twice with the extracted compiler and checks plugin registration in isolated QuickJS contexts. On a `v*` tag push, successful checks publish the archives and their SHA-256 hashes in `rushc.json` to GitHub Releases.
+Run `bash scripts/package.sh` to build `target/rushc-<target>.tar.gz` for the current host. Install `rust-src` first.
+
+Run CI manually to test all six archives and download a preview of `rushc.json` without publishing. Each runner installs its archive through the pinned Equicord installer, builds a release, then rebuilds offline. Plugins register, start and stop in isolated QuickJS contexts with a mock host. This does not verify compatibility with a live client. A successful `v*` tag push publishes the archives and their SHA-256 hashes in `rushc.json` to GitHub Releases.
 
 Extract `rushc-<target>.tar.gz` for x64 or ARM64 on Windows, Linux or macOS and put its `bin` directory first on your PATH. Keep the adjacent `lib` directory in place. The archive includes Cargo and the library sources. Other Rushc commands still need a Rust toolchain.
 
