@@ -3951,19 +3951,17 @@ ret"
                         self.write(home, ty, Value::Reg(value))?;
                     }
                 } else if self.module.windows
-                    && template == "int $$0x29"
                     && asm.next.is_none()
                     && let [(_, AsmOperand::In(hir::Reg::Named(reg), value))] =
                         asm.operands.as_slice()
-                    && reg == "ecx"
                 {
+                    let body = match (self.module.target.arch, template.as_str(), reg.as_str()) {
+                        (object::Arch::X64, "int $$0x29", "ecx") => "int 0x29\nud2",
+                        (object::Arch::Arm64, "brk 0xF003", "x0") => "brk #0xf003",
+                        _ => return Err(format!("unsupported inline assembly {template}")),
+                    };
                     let input = self.operand(value)?;
-                    self.helper(
-                        "rushc_fastfail",
-                        Some("int 0x29\nud2"),
-                        &[input],
-                        Ty::UNIT(),
-                    )?;
+                    self.helper("rushc_fastfail", Some(body), &[input], Ty::UNIT())?;
                 } else if template.starts_with('#')
                     || (template.starts_with("/*")
                         && template.ends_with("*/")
