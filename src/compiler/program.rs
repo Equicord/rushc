@@ -611,6 +611,7 @@ impl<'s> Program<'s> {
             return Err(UNEVALUATED);
         }
         let mut locals = vec![None; body.vars.len()];
+        let mut casts = Map::default();
         for (slot, input) in locals[1..].iter_mut().zip(inputs) {
             *slot = Some(*input);
         }
@@ -693,13 +694,14 @@ impl<'s> Program<'s> {
                         let value = self
                             .read_const(operand, args, &locals)?
                             .constant(ty(&self.solver, operand)?)?;
-                        let ConstKind::Value(_, value) = value.kind() else {
+                        let ConstKind::Value(_, data) = value.kind() else {
                             return Err(UNEVALUATED);
                         };
-                        Local::from_const(Const::new(ConstKind::Value(
-                            subst(*to, &args),
-                            value.clone(),
-                        )))?
+                        let to = subst(*to, &args);
+                        let cast = casts
+                            .entry((value, to))
+                            .or_insert_with(|| Const::new(ConstKind::Value(to, data.clone())));
+                        Local::from_const(*cast)?
                     }
                     Value::Repeat(operand, count) => {
                         let count = self.bits(subst(*count, &args))?;

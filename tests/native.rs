@@ -23,6 +23,16 @@ static SYMBOL: Symbol = {
     Symbol(name.as_ptr(), 42)
 };
 const NEXT: fn(u32) -> u32 = |x| x + 1;
+const TOTAL: u32 = {
+    let a = b"123";
+    let b = b"456";
+    let (mut sum, mut i) = (0, 0);
+    while i < a.len() {
+        sum += a[i] as u32 + b[i] as u32;
+        i += 1;
+    }
+    sum
+};
 
 struct Point { x: i32, y: i32 }
 enum Pick { One(i32), Both(Point), None }
@@ -84,6 +94,7 @@ fn main() {
     struct Local;
     impl Local { fn new() -> i32 { 11 } }
     assert!(unsafe { asm_test() } == 33);
+    assert!(TOTAL == 309);
     let list = words();
     assert!(fib(7) == 13 && list[0] == "first" && list[1] == "last");
     assert!(calc(Point { x: 2, y: 3 }) == 5);
@@ -635,7 +646,9 @@ fn native_rebinds_cached_calls() {
 pub fn one() -> i32 {{ 1 }}
 #[unsafe(no_mangle)]
 pub fn two() -> i32 {{ 2 }}
-fn main() -> i32 {{ {call}() }}
+fn left() -> i32 {{ one() }}
+fn right() -> i32 {{ two() }}
+fn main() -> i32 {{ if left() == 1 && right() == 2 {{ {call}() }} else {{ 9 }} }}
 "#
             ),
         )
@@ -649,10 +662,12 @@ fn main() -> i32 {{ {call}() }}
             .unwrap();
         let log = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{log}");
-        if result == 2 {
+        if result == 1 {
+            assert!(log.contains("Functions: 4 compiled, 1 reused"), "{log}");
+        } else {
             assert!(log.contains("resolved crates for rebind"), "{log}");
             assert!(
-                log.contains("Bodies: 1 checked, 1 lowered, 2 reused"),
+                log.contains("Bodies: 1 checked, 1 lowered, 4 reused"),
                 "{log}"
             );
             assert!(log.contains("Functions: 0 compiled"), "{log}");

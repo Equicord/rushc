@@ -3,6 +3,7 @@ use crate::compiler::low::{AsmOperand, Base, Callee, Compiled, Inst, Referent, T
 use crate::compiler::object::Arch;
 use crate::compiler::{arm64, resolve::input_hash, x64};
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -150,7 +151,17 @@ impl Backend {
             function.hash(&mut hash);
         }
         let key = hash.finish();
-        let worker = if self.old.contains_key(&key) {
+        let cached = self.cache.is_some()
+            && match self.new.entry(key) {
+                Entry::Occupied(_) => true,
+                Entry::Vacant(slot) => {
+                    let previous = self.old.remove(&key);
+                    let found = previous.is_some();
+                    slot.insert(previous.unwrap_or_default());
+                    found
+                }
+            };
+        let worker = if cached {
             self.reused += 1;
             None
         } else {
@@ -194,9 +205,7 @@ impl Backend {
             }
             code
         } else {
-            let bytes = &self.old[&key];
-            self.new.entry(key).or_insert_with(|| bytes.clone());
-            bincode::deserialize(bytes).map_err(|e| e.to_string())?
+            bincode::deserialize(&self.new[&key]).map_err(|e| e.to_string())?
         };
         if self.cache.is_some() {
             for piece in &mut code.pieces {

@@ -133,27 +133,33 @@ impl Module<'_, '_> {
         matches!(ty.kind(), TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) if !self.program.is_sized(*inner) && !matches!(inner.kind(), TyKind::Foreign(_)))
     }
 
-    fn scalar(&mut self, ty: Ty) -> Result<Type> {
+    fn scalar_type(&mut self, ty: Ty) -> Option<Type> {
         match ty.kind() {
-            TyKind::Bool => Ok(Type::I8),
-            TyKind::Char => Ok(Type::I32),
-            TyKind::Int(int) if int.bits() <= 64 => Ok(match int.bits() {
+            TyKind::Bool => Some(Type::I8),
+            TyKind::Char => Some(Type::I32),
+            TyKind::Int(int) if int.bits() <= 64 => Some(match int.bits() {
                 8 => Type::I8,
                 16 => Type::I16,
                 32 => Type::I32,
                 _ => Type::I64,
             }),
-            TyKind::Float(Float::F32) => Ok(Type::F32),
-            TyKind::Float(Float::F64) => Ok(Type::F64),
+            TyKind::Float(Float::F32) => Some(Type::F32),
+            TyKind::Float(Float::F64) => Some(Type::F64),
             TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) if self.program.is_sized(*inner) => {
-                Ok(Type::I64)
+                Some(Type::I64)
             }
-            TyKind::FnPtr(_) => Ok(Type::I64),
-            _ => Err(format!(
+            TyKind::FnPtr(_) => Some(Type::I64),
+            _ => None,
+        }
+    }
+
+    fn scalar(&mut self, ty: Ty) -> Result<Type> {
+        self.scalar_type(ty).ok_or_else(|| {
+            format!(
                 "unsupported native scalar {}",
                 self.program.solver.types.show(ty, &[])
-            )),
-        }
+            )
+        })
     }
 
     fn param(&mut self, ty: Ty) -> Result<Param> {
@@ -175,7 +181,7 @@ impl Module<'_, '_> {
     }
 
     fn register_type(&mut self, ty: Ty, convention: Convention) -> Result<Option<Ty>> {
-        if self.scalar(ty).is_ok() {
+        if self.scalar_type(ty).is_some() {
             return Ok(Some(ty));
         }
         if convention == Convention::Rust {
@@ -233,7 +239,7 @@ impl Module<'_, '_> {
         let fields = self.program.solver.fields(item);
         fields[0].iter().all(|field| {
             let field = self.program.normal(subst(*field, &args));
-            if self.scalar(field) == Ok(Type::I64) {
+            if self.scalar_type(field) == Some(Type::I64) {
                 return true;
             }
             let TyKind::Adt(id, args) = *field.kind() else {
@@ -242,7 +248,7 @@ impl Module<'_, '_> {
             matches!(self.program.solver.types.kind(id), ItemKind::Union(..))
                 && self.program.solver.fields(id)[0].iter().any(|member| {
                     let member = self.program.normal(subst(*member, &args));
-                    self.scalar(member) == Ok(Type::I64)
+                    self.scalar_type(member) == Some(Type::I64)
                 })
         })
     }
@@ -1350,7 +1356,7 @@ impl<'a, 's> Module<'a, 's> {
             module: self,
             body,
             args,
-            locals: Vec::new(),
+            locals: Vec::with_capacity(body.vars.len()),
             conditional_drops: Vec::new(),
             caller: None,
             function: Function {
@@ -1359,7 +1365,7 @@ impl<'a, 's> Module<'a, 's> {
                 params: Vec::new(),
                 regs: Vec::new(),
                 slots: Vec::new(),
-                blocks: Vec::new(),
+                blocks: Vec::with_capacity(body.blocks.len()),
                 pads: Vec::new(),
                 insts: Vec::new(),
                 values: Vec::new(),
@@ -1549,7 +1555,7 @@ impl Lower<'_, '_, '_> {
         }
         for (i, var) in body.vars.iter().enumerate() {
             let ty = self.concrete(var.ty);
-            let scalar = self.module.scalar(ty).ok();
+            let scalar = self.module.scalar_type(ty);
             let param = i > 0
                 && i <= body.args as usize
                 && !(i == 1
@@ -2696,10 +2702,10 @@ ret"
             if size == 0 {
                 return Ok(());
             }
-            if self.module.scalar(ty).is_err() {
+            if self.module.scalar_type(ty).is_none() {
                 return self.assign_to(dest, from, &Rvalue::Use(operand.clone()));
             }
-            if self.module.scalar(from).is_err() {
+            if self.module.scalar_type(from).is_none() {
                 let storage = self.storage(from)?;
                 self.assign_to(storage, from, &Rvalue::Use(operand.clone()))?;
                 let value = self.read(storage, ty)?;
@@ -2707,7 +2713,7 @@ ret"
             }
         }
         if let Rvalue::Use(Operand::Const(c)) = value
-            && self.module.scalar(ty).is_err()
+            && self.module.scalar_type(ty).is_none()
             && !self.module.wide(ty)
         {
             let constant = match c.kind {
@@ -3088,7 +3094,7 @@ ret"
                 };
                 if let Operand::Const(c) = operand
                     && let Literal::Scalar(byte) = c.kind
-                    && (byte == 0 || self.module.scalar(elem).ok() == Some(Type::I8))
+                    && (byte == 0 || self.module.scalar_type(elem) == Some(Type::I8))
                 {
                     self.function.insts.push(Inst::FillMemory {
                         to,
@@ -3269,7 +3275,7 @@ ret"
                 );
             }
             Rvalue::Use(Operand::Move(from) | Operand::Copy(from))
-                if self.module.scalar(ty).is_err() =>
+                if self.module.scalar_type(ty).is_none() =>
             {
                 let (source, _) = self.place(from)?;
                 let (Home::Mem(to), Home::Mem(from)) = (dest, source) else {
@@ -4812,7 +4818,7 @@ ret"
                                             offset: 0,
                                         };
                                         let inner = params[0].ty();
-                                        if self.module.scalar(inner).is_err() {
+                                        if self.module.scalar_type(inner).is_none() {
                                             let load = intrinsic == "volatile_load";
                                             let storage = if load {
                                                 dest
@@ -5384,7 +5390,7 @@ ret"
                         values.extend(self.pair(arg)?);
                     } else if erased(ty) {
                         continue;
-                    } else if self.module.scalar(ty).is_err()
+                    } else if self.module.scalar_type(ty).is_none()
                         && (sig.convention != Convention::Rust
                             || self.module.register_type(ty, sig.convention)?.is_some())
                     {
@@ -5407,7 +5413,7 @@ ret"
                             self.function.insts.push(Inst::Address { out, addr });
                             values.push(Value::Reg(out));
                         }
-                    } else if self.module.scalar(ty).is_err() {
+                    } else if self.module.scalar_type(ty).is_none() {
                         match arg {
                             Operand::Move(place) | Operand::Copy(place) => {
                                 values.push(self.address(place)?)
