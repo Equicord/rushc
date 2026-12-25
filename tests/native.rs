@@ -712,11 +712,16 @@ fn main() -> i32 {{
     assert!(output.status.success() && !log.contains("Fresh"), "{log}");
     let exe = target.join(format!("test-app{}", std::env::consts::EXE_SUFFIX));
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(43));
-    fs::write(
-        dir.join("math/src/lib.rs"),
-        "pub fn sum(a: i32, b: i32) -> i32 { a + b + 2 }",
-    )
-    .unwrap();
+    let math = r#"
+        fn combine(a: i32, b: i32) -> i32 {
+            if a == b { a - b } else { a + b }
+        }
+        pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
+        pub fn read(value: *const i32) -> i32 {
+            if value.is_null() { 0 } else { unsafe { *value } }
+        }
+    "#;
+    fs::write(dir.join("math/src/lib.rs"), math).unwrap();
     let output = compile.output().unwrap();
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && !log.contains("Reused"), "{log}");
@@ -776,6 +781,10 @@ fn main() -> i32 {{
             assert_eq!(std::env::args_os().nth(1).unwrap(), "two words");
             let mut pair = (std::hint::black_box(8usize), 9usize);
             std::mem::swap(&mut pair.0, &mut pair.1);
+            let n = pair.0 as i32;
+            assert_eq!(numbers::sum(n, n), 2);
+            assert_eq!(numbers::read(std::ptr::null()), 0);
+            assert_eq!(numbers::read(&n), 9);
             numbers::sum(pair.0 as i32, pair.1 as i32)
         }"#,
     )
@@ -799,7 +808,7 @@ fn main() -> i32 {{
     );
     fs::write(
         dir.join("math/src/lib.rs"),
-        "pub fn sum(a: i32, b: i32) -> i32 { a - b + 2 }",
+        math.replace("combine(a, b)", "a - b"),
     )
     .unwrap();
     let output = compile.output().unwrap();

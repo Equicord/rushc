@@ -1,24 +1,31 @@
 use super::*;
 use crate::compiler::ty::Map;
 
+pub struct Leaf {
+    signature: Signature,
+    ops: Vec<(Inst, Type)>,
+    result: Value,
+}
+
 impl Value {
-    fn rebase(&mut self, base: Reg) {
+    fn remap(&mut self, regs: &[Option<Reg>]) -> Option<()> {
         if let Value::Reg(r) = self {
-            *r += base;
+            *r = regs[*r as usize]?;
         }
+        Some(())
     }
 }
 
 impl Inst {
-    fn rebase(mut self, base: Reg) -> Option<Self> {
-        match &mut self {
+    fn remap(&mut self, regs: &[Option<Reg>], dest: Reg) -> Option<Reg> {
+        let out = match self {
             Inst::Copy { out, value } => {
-                *out += base;
-                value.rebase(base);
+                value.remap(regs)?;
+                out
             }
             Inst::Unary { out, value, .. } | Inst::Convert { out, value, .. } => {
-                *out += base;
-                *value += base;
+                *value = regs[*value as usize]?;
+                out
             }
             Inst::Binary {
                 out, left, right, ..
@@ -26,53 +33,162 @@ impl Inst {
             | Inst::Compare {
                 out, left, right, ..
             } => {
-                *out += base;
-                left.rebase(base);
-                right.rebase(base);
+                left.remap(regs)?;
+                right.remap(regs)?;
+                out
+            }
+            Inst::Select { out, test, yes, no } => {
+                *test = regs[*test as usize]?;
+                yes.remap(regs)?;
+                no.remap(regs)?;
+                out
             }
             Inst::Load {
                 out,
                 addr,
                 volatile: false,
             }
-            | Inst::Address { out, addr }
-                if addr.index.is_none() =>
-            {
-                let Base::Reg(r) = &mut addr.base else {
-                    return None;
-                };
-                *out += base;
-                *r += base;
+            | Inst::Address { out, addr } => {
+                match &mut addr.base {
+                    Base::Reg(r) => *r = regs[*r as usize]?,
+                    Base::Slot(_) => return None,
+                    Base::Symbol(_) => {}
+                }
+                if let Some((r, _)) = &mut addr.index {
+                    *r = regs[*r as usize]?;
+                }
+                out
             }
             _ => return None,
-        }
-        Some(self)
+        };
+        Some(std::mem::replace(out, dest))
     }
 }
 
 impl Function {
-    pub fn can_inline(&self) -> bool {
+    pub fn leaf(&self) -> Option<Leaf> {
         let sig = &self.signatures[self.signature as usize];
-        self.insts.len() <= 10
-            && self.blocks.len() <= 6
-            && self.regs.len() <= 24
-            && self.features.0 == 0
-            && sig.convention == Convention::Rust
-            && sig.results.len() == 1
-            && sig.params.iter().all(|p| p.pass == Pass::Direct)
-            && self
-                .blocks
-                .iter()
-                .enumerate()
-                .all(|(i, b)| match b.terminator {
-                    Terminator::Jump(n) => n as usize == i + 1,
-                    Terminator::Return(_) => i + 1 == self.blocks.len(),
-                    _ => false,
-                })
-            && self.insts.iter().all(|inst| inst.rebase(0).is_some())
+        if self.insts.len() > 32
+            || self.blocks.len() > 12
+            || self.regs.len() > 64
+            || self.features.0 != 0
+            || sig.convention != Convention::Rust
+            || sig.results.len() != 1
+            || sig.params.iter().any(|p| p.pass != Pass::Direct)
+        {
+            return None;
+        }
+        let mut regs = [None; 64];
+        for (i, &r) in self.params.iter().enumerate() {
+            regs[r as usize] = Some(i as Reg);
+        }
+        let mut ops = Vec::new();
+        let mut at = 0;
+        let mut branch = None;
+        let mut first = None;
+        loop {
+            let block = &self.blocks[at];
+            for mut op in self.insts[block.range()].iter().copied() {
+                if branch.is_some()
+                    && !matches!(
+                        op,
+                        Inst::Copy { .. }
+                            | Inst::Address { .. }
+                            | Inst::Select { .. }
+                            | Inst::Binary {
+                                op: Binary::Add
+                                    | Binary::Sub
+                                    | Binary::Mul
+                                    | Binary::And
+                                    | Binary::Or
+                                    | Binary::Xor,
+                                ..
+                            }
+                    )
+                {
+                    return None;
+                }
+                let dest = (self.params.len() + ops.len()) as Reg;
+                let out = op.remap(&regs, dest)? as usize;
+                regs[out] = Some(match op {
+                    Inst::Copy {
+                        value: Value::Reg(r),
+                        ..
+                    }
+                    | Inst::Address {
+                        addr:
+                            Addr {
+                                base: Base::Reg(r),
+                                offset: 0,
+                                index: None,
+                            },
+                        ..
+                    } => r,
+                    _ => {
+                        if ops.len() == 10 {
+                            return None;
+                        }
+                        ops.push((op, self.regs[out]));
+                        dest
+                    }
+                });
+            }
+            let next = match block.terminator {
+                Terminator::Jump(n) => n,
+                Terminator::Test { value, yes, no } => {
+                    let test = regs[value as usize]?;
+                    if let Some(i) = (test as usize).checked_sub(self.params.len())
+                        && let Inst::Copy {
+                            value: Value::Bits(bit),
+                            ..
+                        } = ops[i].0
+                    {
+                        if bit == 0 { no } else { yes }
+                    } else if branch.is_none() && no as usize > at {
+                        branch = Some((test, no, regs));
+                        yes
+                    } else {
+                        return None;
+                    }
+                }
+                Terminator::Return(list) => {
+                    let mut result = self.values[list.start as usize];
+                    result.remap(&regs)?;
+                    if let Some((test, no, saved)) = branch {
+                        let Some(yes) = first else {
+                            first = Some(result);
+                            regs = saved;
+                            at = no as usize;
+                            continue;
+                        };
+                        let out = (self.params.len() + ops.len()) as Reg;
+                        ops.push((
+                            Inst::Select {
+                                out,
+                                test,
+                                yes,
+                                no: result,
+                            },
+                            sig.results[0].ty,
+                        ));
+                        result = Value::Reg(out);
+                    }
+                    return Some(Leaf {
+                        signature: sig.clone(),
+                        ops,
+                        result,
+                    });
+                }
+                _ => return None,
+            };
+            if next as usize <= at {
+                return None;
+            }
+            at = next as usize;
+        }
     }
 
-    pub fn inline_leaves(&mut self, leaves: &Map<SymbolId, Function>) {
+    pub fn inline_leaves(&mut self, leaves: &Map<SymbolId, Leaf>) {
         let callee = |inst: &Inst| {
             let Inst::Call {
                 callee: Callee::Symbol(id),
@@ -85,7 +201,7 @@ impl Function {
                 return None;
             };
             let f = leaves.get(&id)?;
-            if self.signatures[signature as usize] != f.signatures[f.signature as usize] {
+            if self.signatures[signature as usize] != f.signature {
                 return None;
             }
             let [Value::Reg(out)] = self.values[results.range()] else {
@@ -98,6 +214,7 @@ impl Function {
         }
         let original = std::mem::take(&mut self.insts);
         self.insts.reserve(original.len());
+        let mut regs = Vec::new();
         for block in &mut self.blocks {
             let start = self.insts.len() as u32;
             for inst in &original[block.range()] {
@@ -105,21 +222,28 @@ impl Function {
                     self.insts.push(*inst);
                     continue;
                 };
-                let base = self.regs.len() as Reg;
-                self.regs.extend_from_slice(&f.regs);
-                for (&param, &value) in f.params.iter().zip(&self.values[args.range()]) {
-                    self.insts.push(Inst::Copy {
-                        out: base + param,
-                        value,
-                    });
+                regs.clear();
+                for (&value, param) in self.values[args.range()].iter().zip(&f.signature.params) {
+                    let r = match value {
+                        Value::Reg(r) => r,
+                        Value::Bits(_) => {
+                            let out = self.regs.len() as Reg;
+                            self.regs.push(param.ty);
+                            self.insts.push(Inst::Copy { out, value });
+                            out
+                        }
+                    };
+                    regs.push(Some(r));
                 }
-                self.insts
-                    .extend(f.insts.iter().map(|op| op.rebase(base).unwrap()));
-                let Terminator::Return(list) = f.blocks.last().unwrap().terminator else {
-                    unreachable!()
-                };
-                let mut value = f.values[list.start as usize];
-                value.rebase(base);
+                for &(mut op, ty) in &f.ops {
+                    let dest = self.regs.len() as Reg;
+                    op.remap(&regs, dest).unwrap();
+                    regs.push(Some(dest));
+                    self.regs.push(ty);
+                    self.insts.push(op);
+                }
+                let mut value = f.result;
+                value.remap(&regs).unwrap();
                 self.insts.push(Inst::Copy { out, value });
             }
             block.insts = start..self.insts.len() as u32;

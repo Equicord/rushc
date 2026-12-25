@@ -1345,22 +1345,7 @@ pub fn generate(
                     })
             });
             if release {
-                if let Source::Item(item) = source
-                    && module.program.solver.types.crate_of(item) != module.program.krate
-                    && function.can_inline()
-                    && !module
-                        .program
-                        .solver
-                        .types
-                        .attribute_words(item, "inline")
-                        .iter()
-                        .any(|word| {
-                            module.program.solver.types.session.interner.text(*word) == "never"
-                        })
-                {
-                    leaves.insert(symbol, function.clone());
-                }
-                callers.push((pending, symbol, function, name, defer));
+                callers.push((pending, symbol, function, name, defer, source));
             } else {
                 backend.submit(&mut module.unit, symbol, function, name, defer)?;
             }
@@ -1375,8 +1360,19 @@ pub fn generate(
             failures.push(error);
         }
         while callers.last().is_some_and(|c| c.0 == module.pending.len()) {
-            let (_, symbol, mut function, name, defer) = callers.pop().unwrap();
+            let (_, symbol, mut function, name, defer, source) = callers.pop().unwrap();
             function.inline_leaves(&leaves);
+            let types = &module.program.solver.types;
+            if let Source::Item(item) = source
+                && types.crate_of(item) != module.program.krate
+                && let Some(leaf) = function.leaf()
+                && !types
+                    .attribute_words(item, "inline")
+                    .iter()
+                    .any(|word| types.session.interner.text(*word) == "never")
+            {
+                leaves.insert(symbol, leaf);
+            }
             backend.submit(&mut module.unit, symbol, function, name, defer)?;
         }
     }
