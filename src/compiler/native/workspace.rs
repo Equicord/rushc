@@ -656,9 +656,29 @@ impl Graph {
                 .env
                 .insert(format!("CARGO_PKG_VERSION_{key}"), value.to_owned());
         }
-        if unit.pkg_id.starts_with("registry+") && package == "cc" {
-            options.cfg.retain(|s| s != "feature=\"parallel\"");
-        }
+        let parallel = if unit.pkg_id.starts_with("registry+")
+            && package == "cc"
+            && unit.features.iter().any(|f| f == "parallel")
+        {
+            let runner = root.join("src/parallel/command_runner.rs");
+            if self.release
+                && version.starts_with("1.")
+                && fs::read_to_string(&runner).is_ok_and(|source| {
+                    source.contains("pub(crate) fn run_commands_in_parallel(")
+                        && source.contains("Iterator<Item = Result<Command, Error>>")
+                })
+            {
+                if env::var_os("RUSHC_TIMINGS").is_some() {
+                    eprintln!("   Using parallel C compilation for cc {version}");
+                }
+                Some((runner, include_str!("cc_runner.rs")))
+            } else {
+                options.cfg.retain(|s| s != "feature=\"parallel\"");
+                None
+            }
+        } else {
+            None
+        };
         let mut deps = Vec::new();
         let mut script = None;
         for dep in &unit.dependencies {
@@ -728,7 +748,9 @@ impl Graph {
             *stamp = hash.finish();
         }
         let start = self.frontend.session.items.len();
+        self.frontend.session.source_override = parallel;
         let id = self.frontend.session.load(&options, &self.cfg, &externs);
+        self.frontend.session.source_override = None;
         let mut links = options.links.iter().cloned().collect::<BTreeSet<_>>();
         for data in &self.frontend.session.items[start..] {
             if !matches!(data.item.kind, ItemKind::Extern(..)) {
@@ -821,6 +843,7 @@ impl Graph {
                     "1",
                 );
             }
+            let start = std::time::Instant::now();
             let result = cmd
                 .current_dir(root)
                 .envs(&options.env)
@@ -842,6 +865,12 @@ impl Graph {
                 .env("OUT_DIR", &out)
                 .output()
                 .map_err(|e| format!("{}: {e}", exe.display()))?;
+            if env::var_os("RUSHC_TIMINGS").is_some() {
+                eprintln!(
+                    "   Ran {package} build script in {:.3}s",
+                    start.elapsed().as_secs_f64()
+                );
+            }
             if !result.status.success() {
                 return Err(format!(
                     "{package} build script {}: {}",

@@ -35,6 +35,8 @@ For a Cargo workspace, install `rust-src` and run `rushc native --manifest-path 
 
 `rushc native --manifest-path Cargo.toml --locked --release` writes to `target/rushc-native/release`. It disables debug assertions and ordinary runtime overflow checks, folds integer constants, asks C build scripts for optimization level 3 and enables dead stripping at link time. This experimental profile has fixed settings. It does not implement Cargo's LTO or all project profile overrides.
 
+For release builds using the `parallel` feature of supported registry versions of `cc` 1.x, Rushc substitutes a synchronous worker pool for the async command runner in memory. It runs up to 16 C compiler processes, limited by available CPUs. Other versions keep serial compilation. Set `RUSHC_TIMINGS=1` to see which runner Rushc selected and how long each build script took.
+
 Native workspace builds skip unchanged targets. After a target edit, Rushc can reuse resolved dependencies and the compiled build script. It reruns the target's build script and parses the target again.
 
 Rushc can recheck an edited function, method or trait default once and lower each compiled specialization. This includes type and const generics, calls to newly reached local functions and many expression macros. For closure arguments it rechecks the enclosing function to recover the closure type. It also checks edited bodies with no callers.

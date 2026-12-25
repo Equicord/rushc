@@ -312,6 +312,66 @@ fn main() {
 }
 
 #[test]
+#[ignore = "requires rust-src, cc and a C compiler"]
+fn native_parallel_c_build() {
+    let dir = std::env::temp_dir().join(format!("rushc-cc-{}", std::process::id()));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"
+[package]
+name = "parallel-c"
+version = "0.1.0"
+edition = "2024"
+[build-dependencies]
+cc = { version = "=1.12.0", features = ["parallel"] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("build.rs"),
+        r#"fn main() {
+    cc::Build::new().files(["first.c", "second.c"]).compile("example");
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        r#"unsafe extern "C" { fn first() -> i32; fn second() -> i32; }
+fn main() -> i32 { unsafe { first() + second() } }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("first.c"), "int first(void) { return 30; }").unwrap();
+    fs::write(dir.join("second.c"), "#error missing_second\n").unwrap();
+    let mut compile = Command::new(env!("CARGO_BIN_EXE_rushc"));
+    compile
+        .current_dir(&dir)
+        .env("RUSTC", dir.join("missing-rustc"))
+        .env("RUSHC_TIMINGS", "1")
+        .args(["native", "--manifest-path", "Cargo.toml", "--release"]);
+    let failed = compile.output().unwrap();
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && log.contains("second.c"),
+        "{log}"
+    );
+    assert!(log.contains("Using parallel C compilation"), "{log}");
+    fs::write(dir.join("second.c"), "int second(void) { return 12; }").unwrap();
+    let output = compile.args(["--locked", "--offline"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exe = dir.join(format!(
+        "target/rushc-native/release/parallel-c{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert_eq!(Command::new(exe).status().unwrap().code(), Some(42));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "requires rust-src, the Cargo build-std dependencies and a C linker"]
 fn native_workspace() {
     let dir = std::env::temp_dir().join(format!("rushc-workspace-{}", std::process::id()));

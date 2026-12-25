@@ -225,6 +225,8 @@ pub enum Miss {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     #[serde(skip)]
+    pub source_override: Option<(PathBuf, &'static str)>,
+    #[serde(skip)]
     pub late_inputs: Option<HashMap<PathBuf, Option<u64>>>,
     pub body_items: HashSet<ItemId>,
     included: HashSet<PathBuf>,
@@ -653,7 +655,7 @@ impl Session {
         if self.crates[krate as usize].inputs.contains_key(path) {
             self.included.insert(path.into());
         }
-        let text = match self
+        let mut text = match self
             .read_input(krate, path)
             .and_then(|v| String::from_utf8(v).map_err(std::io::Error::other))
         {
@@ -664,6 +666,11 @@ impl Session {
                 return None;
             }
         };
+        if let Some((file, source)) = &self.source_override
+            && file == path
+        {
+            text = (*source).to_owned();
+        }
         let base = self
             .files
             .last()
