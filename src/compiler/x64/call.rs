@@ -97,7 +97,8 @@ impl Layout {
     ) -> Result<Layout, String> {
         let abi = Abi::of(signature.convention, os);
         let (ints, vectors) = abi.param_registers(os);
-        let positional = matches!(abi.kind, Kind::Win64 | Kind::Vectorcall);
+        let positional = matches!(abi.kind, Kind::Win64 | Kind::Vectorcall)
+            || abi.kind == Kind::Rust && os == Os::Windows;
         let start = places.len();
         let mut stack = if positional { 32 } else { 0 };
         let mut used = [0usize; 2];

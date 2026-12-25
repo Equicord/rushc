@@ -254,6 +254,23 @@ impl Module<'_, '_> {
         })
     }
 
+    fn return_pair(&mut self, ty: Ty, convention: Convention) -> Option<(Ty, Ty, u64)> {
+        if convention != Convention::Rust {
+            return self
+                .integer_pair(ty, convention)
+                .then(|| (Ty::USIZE(), Ty::USIZE(), 8));
+        }
+        let Repr::Pair(a, b, offset) = self.program.layout(ty).ok()?.repr else {
+            return None;
+        };
+        let scalar = |prim: Prim| match prim {
+            Prim::Float(f @ (Float::F32 | Float::F64)) => Some(Ty::float(f)),
+            Prim::Float(_) => None,
+            Prim::Int(..) | Prim::Pointer => tag_type(prim.size()).ok(),
+        };
+        Some((scalar(a.prim)?, scalar(b.prim)?, offset))
+    }
+
     fn signature(&mut self, item: ItemId, args: Args) -> Result<Signature> {
         if let Some(sig) = self.signatures.get(&(item, args)) {
             return Ok(sig.clone());
@@ -334,8 +351,8 @@ impl Module<'_, '_> {
             }]
         } else if erased(output) {
             vec![]
-        } else if self.integer_pair(output, convention) {
-            vec![self.param(Ty::USIZE())?; 2]
+        } else if let Some((a, b, _)) = self.return_pair(output, convention) {
+            vec![self.param(a)?, self.param(b)?]
         } else if let Some(register) = self.register_type(output, convention)? {
             vec![self.param(register)?]
         } else {
@@ -3768,8 +3785,12 @@ ret"
                 let results = if self.function.signatures[0].results.is_empty() {
                     List::default()
                 } else if self.function.signatures[0].results.len() == 2 {
-                    let lo = self.read(home, Ty::USIZE())?;
-                    let hi = self.read(self.offset(home, 8)?, Ty::USIZE())?;
+                    let (a, b, offset) = self
+                        .module
+                        .return_pair(ty, self.function.signatures[0].convention)
+                        .ok_or("missing return pair layout")?;
+                    let lo = self.read(home, a)?;
+                    let hi = self.read(self.offset(home, offset)?, b)?;
                     self.list(&[Value::Reg(lo), Value::Reg(hi)])
                 } else {
                     let value = if ty.is_unit() {
@@ -5562,9 +5583,13 @@ ret"
                     unwind: None,
                 });
                 if let (Some(lo), Some(hi)) = (result, second) {
-                    let (dest, _) = self.place(&call.dest)?;
-                    self.write(dest, Ty::USIZE(), Value::Reg(lo))?;
-                    self.write(self.offset(dest, 8)?, Ty::USIZE(), Value::Reg(hi))?;
+                    let (dest, ty) = self.place(&call.dest)?;
+                    let (a, b, offset) = self
+                        .module
+                        .return_pair(ty, convention)
+                        .ok_or("missing call result pair layout")?;
+                    self.write(dest, a, Value::Reg(lo))?;
+                    self.write(self.offset(dest, offset)?, b, Value::Reg(hi))?;
                 } else if let Some(reg) = result {
                     let (dest, ty) = self.place(&call.dest)?;
                     let ty = self

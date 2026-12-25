@@ -279,6 +279,21 @@ pub extern "C" fn scale(x: f64, y: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+pub fn relay(f: fn(u8, &str) -> (*const u8, usize), i: u8, s: &str, extra: usize) -> (*const u8, usize) {
+    let (ptr, len) = f(i, s);
+    (ptr, len + extra)
+}
+
+#[unsafe(no_mangle)]
+pub fn flags(f: fn(usize, usize, usize) -> (bool, bool), a: usize, b: usize, c: usize) -> (bool, bool) {
+    let (x, y) = f(a, b, c);
+    (y, x)
+}
+
+#[unsafe(no_mangle)]
+pub fn mixed(a: f64, b: u32) -> (f64, u32) { (a * 2.0, b + 1) }
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cast_wide(x: f64, signed: bool, high: bool) -> u64 {
     let bits = if signed { (x as i128) as u128 } else { x as u128 };
     if high { (bits >> 64) as u64 } else { bits as u64 }
@@ -328,6 +343,12 @@ struct Triple(i64, i64, i64);
 struct Pair(i64, i64);
 extern "C" fn swap(x: Pair) -> Pair { Pair(x.1, x.0) }
 extern "C" fn reverse(x: Triple) -> Triple { Triple(x.2, x.1, x.0) }
+fn measure(i: u8, s: &str) -> (*const u8, usize) { (s.as_ptr(), s.len() + i as usize) }
+unsafe extern "Rust" {
+    fn relay(f: fn(u8, &str) -> (*const u8, usize), i: u8, s: &str, extra: usize) -> (*const u8, usize);
+    fn flags(f: fn(usize, usize, usize) -> (bool, bool), a: usize, b: usize, c: usize) -> (bool, bool);
+    fn mixed(a: f64, b: u32) -> (f64, u32);
+}
 unsafe extern "C" {
     fn combine(a: Pair, b: Pair, f: extern "C" fn(Pair) -> Pair) -> Pair;
     fn rotate(x: Triple, n: i64, f: extern "C" fn(Triple) -> Triple) -> Triple;
@@ -341,6 +362,14 @@ unsafe extern "C" {
 
 fn main() {
     assert_eq!(unsafe { immediate() }, 42);
+    let s = "hello";
+    assert_eq!(unsafe { relay(measure, 7, s, 30) }, (s.as_ptr(), 42));
+    for a in 0..2 {
+        for c in 0..2 {
+            assert_eq!(unsafe { flags(|x, y, z| (x == y, y == z), a, 1, c) }, (c == 1, a == 1));
+        }
+    }
+    assert_eq!(unsafe { mixed(1.25, 41) }, (2.5, 42));
     let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
     assert_eq!((y.0, y.1, y.2), (5, 3, 16));
     let p = unsafe { combine(Pair(2, 5), Pair(7, 11), swap) };
