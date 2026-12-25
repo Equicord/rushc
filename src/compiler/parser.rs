@@ -1018,7 +1018,7 @@ impl<'a> Parser<'a> {
             PatKind::Wild
         } else if self.eat_word(word::BOX) {
             PatKind::Box(self.pat_no_or()?)
-        } else if self.word(0) == word::BUILTIN && self.is_at(1, "#") {
+        } else if matches!(self.word(0), word::BUILTIN | word::K) && self.is_at(1, "#") {
             self.at += 3;
             self.open(b'(', "expected ( here")?;
             let inner = self.pat()?;
@@ -1750,7 +1750,7 @@ impl<'a> Parser<'a> {
                     self.at += 1;
                     ExprKind::Block(None, BlockKind::Try, self.block()?)
                 }
-                word::BUILTIN if self.is_at(1, "#") => {
+                word::BUILTIN | word::K if self.is_at(1, "#") => {
                     self.at += 2;
                     let name = self.name()?.text;
                     ExprKind::Builtin(name, self.group()?.1)
