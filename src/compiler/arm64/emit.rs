@@ -263,16 +263,15 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
         .max()
         .unwrap_or_default();
     let mut size = registers + f.regs.len() as u32 * 8;
+    let mut align = 16;
     let mut offsets = Vec::new();
     for slot in &f.slots {
-        if slot.align > 16 {
-            return Err(format!("unsupported ARM64 stack alignment {}", slot.align));
-        }
+        align = align.max(slot.align);
         size = size.next_multiple_of(slot.align);
         offsets.push(size);
         size += slot.size;
     }
-    size = size.next_multiple_of(16);
+    size = size.next_multiple_of(align.min(4096));
     let mut a = Emitter {
         function: f,
         os: target.os,
@@ -283,6 +282,7 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
     macro_rules! emit {
         ($($arg:tt)*)=>{writeln!(a.code,$($arg)*).unwrap()}
     }
+    let label = if target.os == Os::MacOs { "L" } else { ".L" };
     while size >= 4096 {
         emit!("sub sp, sp, #1, lsl #12\nstr xzr, [sp]");
         size -= 4096;
@@ -290,13 +290,21 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
     if size != 0 {
         emit!("sub sp, sp, #{size}");
     }
+    if align > 16 {
+        emit!("mov x9, sp\nand x9, x9, #{:#x}", !(u64::from(align) - 1));
+        if align > 4096 {
+            emit!(
+                "{label}probe:\nsub x10, sp, #1, lsl #12\ncmp x10, x9\nb.lo {label}aligned\nmov sp, x10\nstr xzr, [sp]\nb {label}probe\n{label}aligned:"
+            );
+        }
+        emit!("mov sp, x9");
+    }
     let sig = &f.signatures[f.signature as usize];
     a.arguments(
         sig,
         &f.params.iter().copied().map(Value::Reg).collect::<Vec<_>>(),
         true,
     )?;
-    let label = if target.os == Os::MacOs { "L" } else { ".L" };
     for (i, block) in f.blocks.iter().enumerate() {
         emit!("{label}b{i}:");
         for j in block.range() {

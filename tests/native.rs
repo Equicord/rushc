@@ -127,6 +127,11 @@ fn other_row(second: bool) -> &'static [Token] {
 }
 
 fn main() {
+    #[repr(align(8192))]
+    struct Aligned(u8);
+    let aligned = Aligned(42);
+    let addr = core::hint::black_box(&aligned.0 as *const u8);
+    assert!(addr.addr() & 8191 == 0);
     struct Local;
     impl Local { fn new() -> i32 { 11 } }
     assert!(unsafe { asm_test() } == 33);
