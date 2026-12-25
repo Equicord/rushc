@@ -147,6 +147,82 @@ fn inline_pair_with_overlapping_results() {
 }
 
 #[test]
+fn fold_private_copy_chains() {
+    let slot = |s| Addr {
+        base: Base::Slot(s),
+        index: None,
+        offset: 0,
+    };
+    let copy = |from, to| Inst::CopyMemory {
+        from: slot(from),
+        to: slot(to),
+        size: 840,
+        align: 8,
+    };
+    for (middle, folded) in [
+        (copy(3, 4), true),
+        (copy(3, 0), false),
+        (copy(1, 4), false),
+        (
+            Inst::Address {
+                out: 0,
+                addr: slot(1),
+            },
+            false,
+        ),
+        (
+            Inst::FillMemory {
+                to: slot(0),
+                byte: 1,
+                size: 840,
+                align: 8,
+            },
+            false,
+        ),
+    ] {
+        let mut f = Function {
+            signature: 0,
+            features: Features(0),
+            params: vec![],
+            regs: vec![Type::I64],
+            slots: vec![
+                Slot {
+                    size: 840,
+                    align: 8
+                };
+                5
+            ],
+            blocks: vec![Block {
+                insts: 0..3,
+                terminator: Terminator::Return(List::default()),
+                ..Block::default()
+            }],
+            pads: vec![],
+            insts: vec![copy(0, 1), middle, copy(1, 2)],
+            values: vec![],
+            cases: vec![],
+            bytes: vec![],
+            signatures: vec![Signature {
+                convention: Convention::Rust,
+                params: vec![],
+                results: vec![],
+                fixed: None,
+            }],
+            asms: vec![],
+            frame: FrameUse::Normal,
+        };
+        f.fold_stack_addresses();
+        f.check().unwrap();
+        if folded {
+            assert_eq!(f.insts, [middle, copy(0, 2)]);
+            assert_eq!(f.slots[1].size, 0);
+        } else {
+            assert_eq!(f.insts, [copy(0, 1), middle, copy(1, 2)]);
+        }
+    }
+}
+
+#[test]
 fn release_optimizations_preserve_results() {
     let options = Options {
         os: Os::Linux,

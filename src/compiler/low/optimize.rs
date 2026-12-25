@@ -397,18 +397,91 @@ impl Function {
             defs[r as usize] += 1;
         }
         let mut count = |r: Reg| uses[r as usize] += 1;
+        let mut copies = vec![0u32; self.slots.len()];
         for inst in &self.insts {
             self.uses(inst, &mut count);
             self.defs(inst, |r| defs[r as usize] += 1);
+            match *inst {
+                Inst::CopyMemory { from, to, .. } => {
+                    for addr in [from, to] {
+                        if let Base::Slot(s) = addr.base {
+                            copies[s as usize] += 1;
+                        }
+                    }
+                }
+                Inst::Address { addr, .. }
+                | Inst::Load { addr, .. }
+                | Inst::Store { addr, .. }
+                | Inst::AtomicLoad { addr, .. }
+                | Inst::AtomicStore { addr, .. }
+                | Inst::AtomicUpdate { addr, .. }
+                | Inst::Exchange { addr, .. }
+                | Inst::ExchangeWide { addr, .. }
+                | Inst::FillMemory { to: addr, .. } => {
+                    if let Base::Slot(s) = addr.base {
+                        copies[s as usize] = 3;
+                    }
+                }
+                _ => {}
+            }
         }
         for block in &self.blocks {
             self.end_uses(&block.terminator, &mut count);
         }
         let mut defined = vec![None; self.regs.len()];
         let mut remove = vec![false; self.insts.len()];
+        let param = |r: Reg| defs[r as usize] == 1 && self.params.contains(&r);
+        let mut written = vec![None; self.slots.len()];
         for block in &self.blocks {
             for i in block.range() {
                 let mut inst = self.insts[i];
+                if let Inst::CopyMemory {
+                    from,
+                    to,
+                    size,
+                    align,
+                } = &mut inst
+                {
+                    if let Base::Slot(s) = from.base
+                        && copies[s as usize] == 2
+                        && let Some(at) = written[s as usize]
+                        && block.range().contains(&at)
+                        && i - at <= 12
+                        && let Inst::CopyMemory {
+                            from: src,
+                            to: tmp,
+                            size: bytes,
+                            align: a,
+                        } = self.insts[at]
+                        && tmp == *from
+                        && bytes == *size
+                        && tmp.index.is_none()
+                        && src.index.is_none()
+                        && to.index.is_none()
+                        && match (src.base, to.base) {
+                            (Base::Slot(x), Base::Slot(y)) => x != y,
+                            (Base::Reg(r), Base::Slot(_)) | (Base::Slot(_), Base::Reg(r)) => {
+                                param(r)
+                            }
+                            _ => false,
+                        }
+                        && self.insts[at + 1..i].iter().all(|op| match op {
+                            Inst::Copy { .. } | Inst::Address { .. } => true,
+                            Inst::CopyMemory { to, .. } => {
+                                matches!(to.base, Base::Slot(_)) && to.base != src.base
+                            }
+                            _ => false,
+                        })
+                    {
+                        *from = src;
+                        *align = (*align).min(a);
+                        remove[at] = true;
+                    }
+                    if let Base::Slot(s) = to.base {
+                        written[s as usize] = Some(i);
+                    }
+                    self.insts[i] = inst;
+                }
                 if let Inst::Load { addr, .. } | Inst::Store { addr, .. } = &mut inst
                     && let Base::Reg(r) = addr.base
                     && let Some(at) = defined[r as usize]
@@ -529,7 +602,7 @@ impl Function {
             .into_iter()
             .zip(&mut self.slots)
             .map(|(fields, slot)| {
-                if fields == [0; 2] || fields[0] == u32::MAX {
+                if fields[0] == u32::MAX {
                     return [None; 2];
                 }
                 *slot = Slot { size: 0, align: 1 };
