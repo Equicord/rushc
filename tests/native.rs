@@ -294,6 +294,18 @@ pub fn flags(f: fn(usize, usize, usize) -> (bool, bool), a: usize, b: usize, c: 
 pub fn mixed(a: f64, b: u32) -> (f64, u32) { (a * 2.0, b + 1) }
 
 #[unsafe(no_mangle)]
+pub fn reorder(f: fn() -> (f64, u32)) -> (u32, f64) {
+    let (x, y) = f();
+    (y, x)
+}
+
+#[unsafe(no_mangle)]
+pub fn swap_floats(f: fn() -> (f64, f64)) -> (f64, f64) {
+    let (x, y) = f();
+    (y, x)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cast_wide(x: f64, signed: bool, high: bool) -> u64 {
     let bits = if signed { (x as i128) as u128 } else { x as u128 };
     if high { (bits >> 64) as u64 } else { bits as u64 }
@@ -348,6 +360,8 @@ unsafe extern "Rust" {
     fn relay(f: fn(u8, &str) -> (*const u8, usize), i: u8, s: &str, extra: usize) -> (*const u8, usize);
     fn flags(f: fn(usize, usize, usize) -> (bool, bool), a: usize, b: usize, c: usize) -> (bool, bool);
     fn mixed(a: f64, b: u32) -> (f64, u32);
+    fn reorder(f: fn() -> (f64, u32)) -> (u32, f64);
+    fn swap_floats(f: fn() -> (f64, f64)) -> (f64, f64);
 }
 unsafe extern "C" {
     fn combine(a: Pair, b: Pair, f: extern "C" fn(Pair) -> Pair) -> Pair;
@@ -370,6 +384,8 @@ fn main() {
         }
     }
     assert_eq!(unsafe { mixed(1.25, 41) }, (2.5, 42));
+    assert_eq!(unsafe { reorder(|| (3.5, 19)) }, (19, 3.5));
+    assert_eq!(unsafe { swap_floats(|| (-1.5, 2.75)) }, (2.75, -1.5));
     let y = unsafe { rotate(Triple(3, 5, 7), 9, reverse) };
     assert_eq!((y.0, y.1, y.2), (5, 3, 16));
     let p = unsafe { combine(Pair(2, 5), Pair(7, 11), swap) };

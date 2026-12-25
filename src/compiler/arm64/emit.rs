@@ -220,6 +220,35 @@ impl Emitter<'_> {
         }
         Ok(())
     }
+
+    fn results(&mut self, sig: &Signature, values: &[Value], incoming: bool) -> Result<(), String> {
+        let (mut int, mut fp) = (0, 0);
+        for (p, &v) in sig.results.iter().zip(values) {
+            let reg = if p.ty.is_int() { int } else { 9 };
+            if incoming {
+                let Value::Reg(r) = v else {
+                    return Err("invalid ARM64 result".into());
+                };
+                if !p.ty.is_int() {
+                    writeln!(self.code, "fmov {}9, {}{fp}", gp(p.ty), float(p.ty)).unwrap();
+                }
+                self.put(r, reg);
+            } else {
+                self.get(reg, v);
+                if !p.ty.is_int() {
+                    writeln!(self.code, "fmov {}{fp}, {}9", float(p.ty), gp(p.ty)).unwrap();
+                } else if p.extend == Extend::Sign {
+                    self.extend(reg, p.ty);
+                }
+            }
+            if p.ty.is_int() {
+                int += 1;
+            } else {
+                fp += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
@@ -354,16 +383,7 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
                         }
                         Callee::Symbol(id) | Callee::Import(id) => emit!("bl sym{id}"),
                     }
-                    for (i, &v) in f.values[results.range()].iter().enumerate() {
-                        let Value::Reg(r) = v else {
-                            return Err("invalid ARM64 result".into());
-                        };
-                        let ty = f.regs[r as usize];
-                        if !ty.is_int() {
-                            emit!("fmov {}0, {}0", gp(ty), float(ty));
-                        }
-                        a.put(r, i as u8);
-                    }
+                    a.results(call, &f.values[results.range()], true)?;
                 }
 
                 Inst::Unary { out, op, value } => {
@@ -772,15 +792,7 @@ pub fn compile(f: &Function, target: &Target) -> Result<Compiled, String> {
                 emit!("b {label}b{otherwise}");
             }
             Terminator::Return(values) => {
-                for (i, &v) in f.values[values.range()].iter().enumerate() {
-                    a.get(i as u8, v);
-                    let p = sig.results[i];
-                    if !p.ty.is_int() {
-                        emit!("fmov {}0, {}0", float(p.ty), gp(p.ty));
-                    } else if p.extend == Extend::Sign {
-                        a.extend(0, p.ty);
-                    }
-                }
+                a.results(sig, &f.values[values.range()], false)?;
                 emit!("mov sp, x29\nldp x29, x30, [sp], #16\nret");
             }
             _ => emit!("brk #0"),
