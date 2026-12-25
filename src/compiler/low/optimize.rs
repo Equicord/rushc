@@ -6,7 +6,7 @@ pub struct Leaf {
     ops: Vec<(Inst, Type)>,
     result: Option<Value>,
     second: Option<Value>,
-    stores: Vec<(i32, Type, Value)>,
+    stores: Vec<Inst>,
     store_if: Option<(Reg, bool)>,
 }
 
@@ -19,7 +19,35 @@ impl Value {
     }
 }
 
+impl Addr {
+    fn remap(&mut self, regs: &[Option<Reg>]) -> Option<()> {
+        match &mut self.base {
+            Base::Reg(r) => *r = regs[*r as usize]?,
+            Base::Slot(_) => return None,
+            Base::Symbol(_) => {}
+        }
+        if let Some((r, _)) = &mut self.index {
+            *r = regs[*r as usize]?;
+        }
+        Some(())
+    }
+}
+
 impl Inst {
+    fn remap_store(&mut self, regs: &[Option<Reg>]) -> Option<()> {
+        match self {
+            Inst::Store { addr, value, .. } => {
+                addr.remap(regs)?;
+                value.remap(regs)
+            }
+            Inst::CopyMemory { to, from, .. } => {
+                to.remap(regs)?;
+                from.remap(regs)
+            }
+            _ => None,
+        }
+    }
+
     fn remap(&mut self, regs: &[Option<Reg>], dest: Reg) -> Option<Reg> {
         let out = match self {
             Inst::Copy { out, value } => {
@@ -65,14 +93,7 @@ impl Inst {
                 volatile: false,
             }
             | Inst::Address { out, addr } => {
-                match &mut addr.base {
-                    Base::Reg(r) => *r = regs[*r as usize]?,
-                    Base::Slot(_) => return None,
-                    Base::Symbol(_) => {}
-                }
-                if let Some((r, _)) = &mut addr.index {
-                    *r = regs[*r as usize]?;
-                }
+                addr.remap(regs)?;
                 out
             }
             _ => return None,
@@ -119,18 +140,20 @@ impl Function {
             visited |= 1 << at;
             let block = &self.blocks[at];
             for mut op in self.insts[block.range()].iter().copied() {
-                if let Inst::Store {
-                    addr:
-                        Addr {
-                            base: Base::Reg(r),
-                            index: None,
-                            offset,
-                        },
-                    ty,
-                    mut value,
-                    volatile: false,
-                } = op
-                    && (indirect || branch.is_some() && !self.params.is_empty())
+                let dest = match op {
+                    Inst::Store {
+                        addr,
+                        volatile: false,
+                        ..
+                    } if indirect || branch.is_some() && !self.params.is_empty() => Some(addr),
+                    Inst::CopyMemory { to, .. } if indirect => Some(to),
+                    _ => None,
+                };
+                if let Some(Addr {
+                    base: Base::Reg(r),
+                    index: None,
+                    ..
+                }) = dest
                     && regs[r as usize] == Some(0)
                     && stores.len() < 2
                 {
@@ -141,8 +164,8 @@ impl Function {
                         return None;
                     }
                     store_if = guard;
-                    value.remap(&regs)?;
-                    stores.push((offset, ty, value));
+                    op.remap_store(&regs)?;
+                    stores.push(op);
                     continue;
                 }
                 if indirect && !stores.is_empty() {
@@ -312,18 +335,9 @@ impl Function {
                     self.insts.push(op);
                 }
                 let before = self.insts.len() as u32;
-                for &(offset, ty, mut value) in &f.stores {
-                    value.remap(&regs).unwrap();
-                    self.insts.push(Inst::Store {
-                        addr: Addr {
-                            base: Base::Reg(regs[0].unwrap()),
-                            index: None,
-                            offset,
-                        },
-                        ty,
-                        value,
-                        volatile: false,
-                    });
+                for mut store in f.stores.iter().copied() {
+                    store.remap_store(&regs).unwrap();
+                    self.insts.push(store);
                 }
                 if let Some((test, on_true)) = f.store_if {
                     let write = self.blocks.len() as BlockId;

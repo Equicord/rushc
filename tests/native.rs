@@ -730,6 +730,9 @@ fn main() -> i32 {{
         pub fn rotate(input: &[u64; 4]) -> [u64; 4] {
             [input[1], input[2], input[3], input[0]]
         }
+        pub fn snapshot(input: &[u64; 32]) -> [u64; 32] {
+            *input
+        }
         pub fn forward(f: fn(&[u64; 4]) -> [u64; 4], input: &[u64; 4]) -> [u64; 4] {
             f(input)
         }
@@ -818,6 +821,11 @@ fn main() -> i32 {{
             assert_eq!(words, [2, 3, 4, 1]);
             let next = Box::new(numbers::rotate(&words));
             assert_eq!(*next, [3, 4, 1, 2]);
+            let mut input = std::hint::black_box([17u64; 32]);
+            input[31] = 42;
+            let saved = numbers::snapshot(&input);
+            input[31] = 0;
+            assert_eq!((saved[0], saved[31], input[31]), (17, 42, 0));
             let max = std::hint::black_box(u64::MAX);
             assert_eq!(max.overflowing_add(1), (0, true));
             assert_eq!(max.overflowing_sub(1), (u64::MAX - 1, false));
