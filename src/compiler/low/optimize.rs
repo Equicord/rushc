@@ -151,7 +151,7 @@ impl Function {
                         addr,
                         volatile: false,
                         ..
-                    } if indirect || branch.is_some() && !self.params.is_empty() => Some(addr),
+                    } if !self.params.is_empty() => Some(addr),
                     Inst::CopyMemory { to, .. } if indirect => Some(to),
                     _ => None,
                 };
@@ -174,9 +174,6 @@ impl Function {
                     stores.push(op);
                     continue;
                 }
-                if indirect && !stores.is_empty() {
-                    return None;
-                }
                 if let Inst::Copy {
                     out,
                     value: Value::Reg(r),
@@ -184,6 +181,9 @@ impl Function {
                 {
                     regs[out as usize] = regs[r as usize];
                     continue;
+                }
+                if !stores.is_empty() && store_if.is_none() {
+                    return None;
                 }
                 let dest = (self.params.len() + ops.len()) as Reg;
                 let out = op.remap(&regs, dest)? as usize;

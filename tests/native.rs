@@ -718,6 +718,11 @@ fn main() -> i32 {{
         }
         pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
         pub fn flip(a: i32, b: i32) -> (i32, i32) { (b, a) }
+        pub fn advance(n: &mut usize) -> usize {
+            let old = *n;
+            *n = old + 1;
+            old
+        }
         pub fn lookup(table: &[u8; 256], index: u8) -> (u8, bool) {
             let i = index as usize;
             (table[i], i < 255)
@@ -897,6 +902,9 @@ fn main() -> i32 {{
             assert_eq!(range.next(), None);
             assert_eq!(range.next(), None);
             assert_eq!(range.start, 65535);
+            let mut index = std::hint::black_box(1usize);
+            assert_eq!(numbers::advance(&mut index), 1);
+            assert_eq!(index, 2);
             let mut iter = bytes.iter();
             for expected in [2, 4, 6, 8, 10] {
                 assert_eq!(iter.next(), Some(&expected));
