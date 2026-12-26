@@ -1131,6 +1131,37 @@ fn main() -> i32 {{ value() + extra() + include_bytes!("delta")[0] as i32 }}
             "{value}"
         );
     }
+    compile.arg("--release");
+    let release = exe
+        .parent()
+        .unwrap()
+        .join("release")
+        .join(exe.file_name().unwrap());
+    for (value, lowered) in [(1, 0), (7, 3), (9, 1)] {
+        fs::write(
+            dir.join("src/main.rs"),
+            format!(
+                r#"
+fn value() -> i32 {{ {value} }}
+fn twice() -> i32 {{ value() * 2 }}
+#[inline(never)]
+fn fixed() -> i32 {{ 3 }}
+fn main() -> i32 {{ twice() + fixed() }}
+"#
+            ),
+        )
+        .unwrap();
+        let output = compile.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        if lowered != 0 {
+            assert!(log.contains(&format!("{lowered} lowered")), "{log}");
+        }
+        assert_eq!(
+            Command::new(&release).status().unwrap().code(),
+            Some(value * 2 + 3)
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

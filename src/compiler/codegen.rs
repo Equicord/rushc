@@ -1052,6 +1052,8 @@ pub fn generate(
     let mut frontend = std::time::Duration::ZERO;
     let mut lowering = std::time::Duration::ZERO;
     let mut leaves = Map::default();
+    let mut local_leaves = Map::default();
+    let mut inlined = Vec::new();
     let mut callers = Vec::new();
     while let Some((source, args)) = module.pending.pop() {
         let result = (|| -> Result<()> {
@@ -1379,22 +1381,28 @@ pub fn generate(
         }
         while callers.last().is_some_and(|c| c.0 == module.pending.len()) {
             let (_, symbol, mut lowered, name, defer, source) = callers.pop().unwrap();
-            lowered.function.inline_leaves(&leaves);
-            let function = lowered.optimize();
             let types = &module.program.solver.types;
             let owner = match source {
                 Source::Item(item) => Some(item),
                 Source::Closure(id) => Some(module.program.solver.closures[id as usize].owner),
                 _ => None,
             };
+            lowered.function.inline_leaves(&leaves, |id| {
+                if let Some(&item) = local_leaves.get(&id) {
+                    inlined.push((item, owner.filter(|_| defer)));
+                }
+            });
+            let function = lowered.optimize();
             if let Some(item) = owner
-                && types.crate_of(item) != module.program.krate
                 && let Some(leaf) = function.leaf()
                 && !types
                     .attribute_words(item, "inline")
                     .iter()
                     .any(|word| types.session.interner.text(*word) == "never")
             {
+                if plan.is_some() && types.crate_of(item) == module.program.krate {
+                    local_leaves.insert(symbol, item);
+                }
                 leaves.insert(symbol, leaf);
             }
             backend.submit(&mut module.unit, symbol, function, name, defer)?;
@@ -1419,7 +1427,7 @@ pub fn generate(
         module.unit.assembly(asm, None)?;
     }
     if let Some(plan) = plan {
-        deferred = plan.save(&mut module, deferred, compiled_count)?;
+        deferred = plan.save(&mut module, deferred, compiled_count, inlined)?;
     }
     for (id, code) in deferred {
         module.unit.function(id, code, None);

@@ -312,7 +312,11 @@ impl Function {
         }
     }
 
-    pub fn inline_leaves(&mut self, leaves: &Map<SymbolId, Leaf>) {
+    pub fn inline_leaves(
+        &mut self,
+        leaves: &Map<SymbolId, Leaf>,
+        mut record: impl FnMut(SymbolId),
+    ) {
         let callee = |inst: &Inst| {
             let Inst::Call {
                 callee: Callee::Symbol(id),
@@ -329,9 +333,9 @@ impl Function {
                 return None;
             }
             match self.values[results.range()] {
-                [] => Some((f, args, None, None)),
-                [Value::Reg(out)] => Some((f, args, Some(out), None)),
-                [Value::Reg(out), Value::Reg(other)] => Some((f, args, Some(out), Some(other))),
+                [] => Some((id, f, args, None, None)),
+                [Value::Reg(out)] => Some((id, f, args, Some(out), None)),
+                [Value::Reg(out), Value::Reg(other)] => Some((id, f, args, Some(out), Some(other))),
                 _ => None,
             }
         };
@@ -344,10 +348,11 @@ impl Function {
         for mut id in 0..self.blocks.len() {
             let mut start = self.insts.len() as u32;
             for inst in &original[self.blocks[id].range()] {
-                let Some((f, args, out, other)) = callee(inst) else {
+                let Some((symbol, f, args, out, other)) = callee(inst) else {
                     self.insts.push(*inst);
                     continue;
                 };
+                record(symbol);
                 regs.clear();
                 for (&value, param) in self.values[args.range()].iter().zip(&f.signature.params) {
                     let r = match value {

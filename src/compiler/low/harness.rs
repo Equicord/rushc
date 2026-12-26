@@ -132,7 +132,7 @@ fn inline_pair_with_overlapping_results() {
         unwind: None,
     });
     function.blocks[0].insts = 0..1;
-    function.inline_leaves(&[(1, leaf)].into_iter().collect());
+    function.inline_leaves(&[(1, leaf)].into_iter().collect(), |id| assert_eq!(id, 1));
     function.check().unwrap();
     let program = interpret::Program {
         functions: vec![function],

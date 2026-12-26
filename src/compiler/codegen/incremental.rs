@@ -28,6 +28,7 @@ struct Header {
     blocked: Set<ItemId>,
     indirect: Set<ItemId>,
     callers: Map<ItemId, Set<ItemId>>,
+    inlined: Map<ItemId, Set<ItemId>>,
     owners: Map<ItemId, Set<ItemId>>,
     closures: Vec<((ItemId, u32), Vec<u32>, SymbolId)>,
     inputs: HashMap<PathBuf, Option<u64>>,
@@ -212,6 +213,12 @@ impl Plan {
                 if let Some(callers) = header.callers.get(&item) {
                     changed.extend(callers);
                 }
+            }
+        }
+        let mut pending: Vec<_> = changed.iter().copied().collect();
+        while let Some(item) = pending.pop() {
+            if let Some(callers) = header.inlined.remove(&item) {
+                pending.extend(callers.into_iter().filter(|caller| changed.insert(*caller)));
             }
         }
         if changed.is_empty()
@@ -445,6 +452,7 @@ impl Plan {
         module: &mut Module,
         code: Vec<(SymbolId, Compiled)>,
         count: usize,
+        inlined: Vec<(ItemId, Option<ItemId>)>,
     ) -> Result<Vec<(SymbolId, Compiled)>> {
         let inputs = module
             .program
@@ -528,6 +536,7 @@ impl Plan {
             blocked,
             indirect: Set::default(),
             callers: Map::default(),
+            inlined: Map::default(),
             owners,
             closures,
             arguments: arguments.values,
@@ -537,6 +546,13 @@ impl Plan {
             code,
             bindings,
         };
+        for (callee, caller) in inlined {
+            if let Some(caller) = caller {
+                header.inlined.entry(callee).or_default().insert(caller);
+            } else {
+                header.blocked.insert(callee);
+            }
+        }
         header.record_calls(module.program.solver.types.session);
         header.write(&self)?;
         Ok(header.code)
