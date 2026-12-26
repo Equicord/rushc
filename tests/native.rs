@@ -718,6 +718,10 @@ fn main() -> i32 {{
         }
         pub fn sum(a: i32, b: i32) -> i32 { combine(a, b) + 2 }
         pub fn flip(a: i32, b: i32) -> (i32, i32) { (b, a) }
+        pub fn lookup(table: &[u8; 256], index: u8) -> (u8, bool) {
+            let i = index as usize;
+            (table[i], i < 255)
+        }
         pub fn take_if(value: &mut i32, take: bool) -> i32 {
             let old = *value;
             if take {
@@ -870,6 +874,10 @@ fn main() -> i32 {{
             assert_eq!(numbers::take_if(&mut value, false), -1);
             assert_eq!(numbers::take_if(&mut value, true), 17);
             assert_eq!(value, 0);
+            let mut table = [0; 256];
+            table[255] = 42;
+            assert_eq!(numbers::lookup(&table, std::hint::black_box(255)), (42, false));
+            assert_eq!(numbers::lookup(&table, std::hint::black_box(254)), (0, true));
             let mut iter = bytes.iter();
             for expected in [2, 4, 6, 8, 10] {
                 assert_eq!(iter.next(), Some(&expected));

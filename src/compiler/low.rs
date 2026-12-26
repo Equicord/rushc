@@ -841,17 +841,49 @@ impl Addr {
 
 impl Function {
     pub fn fold_constants(&mut self) {
+        #[derive(Clone, Copy)]
+        enum Known {
+            Exact(u64),
+            AtMost(u64),
+        }
         let mut known = vec![None; self.regs.len()];
         for id in 0..self.blocks.len() {
             let block = &self.blocks[id];
             for i in block.range() {
                 let inst = self.insts[i];
-                let bits = |value| match value {
+                let fact = |value| match value {
                     Value::Reg(r) => known[r as usize].and_then(|(b, n)| (b == id).then_some(n)),
-                    Value::Bits(n) => Some(n),
+                    Value::Bits(n) => Some(Known::Exact(n)),
+                };
+                let bits = |value| match fact(value)? {
+                    Known::Exact(n) => Some(n),
+                    Known::AtMost(_) => None,
                 };
                 let folded = match inst {
+                    Inst::Convert {
+                        op: Convert::ZeroExtend,
+                        out,
+                        value,
+                    } => {
+                        let mask = u64::MAX >> (64 - self.regs[value as usize].bytes() * 8);
+                        let n = fact(Value::Reg(value)).unwrap_or(Known::AtMost(mask));
+                        known[out as usize] = Some((id, n));
+                        continue;
+                    }
+                    Inst::Copy { out, value } if let Some(n @ Known::AtMost(_)) = fact(value) => {
+                        known[out as usize] = Some((id, n));
+                        continue;
+                    }
                     Inst::Copy { out, value } => bits(value).map(|n| (out, n)),
+                    Inst::Compare {
+                        out,
+                        ty,
+                        cond: Cond::LtUnsigned,
+                        left,
+                        right,
+                    } if let Some(Known::AtMost(max)) = fact(left) => bits(right)
+                        .filter(|n| max < n & (u64::MAX >> (64 - ty.bytes() * 8)))
+                        .map(|_| (out, 1)),
                     Inst::Compare {
                         out,
                         ty,
@@ -897,7 +929,7 @@ impl Function {
                     && self.regs[out as usize].is_int()
                 {
                     let value = n & (u64::MAX >> (64 - self.regs[out as usize].bytes() * 8));
-                    known[out as usize] = Some((id, value));
+                    known[out as usize] = Some((id, Known::Exact(value)));
                     self.insts[i] = Inst::Copy {
                         out,
                         value: Value::Bits(value),
@@ -907,7 +939,7 @@ impl Function {
                 }
             }
             if let Terminator::Test { value, yes, no } = block.terminator
-                && let Some((at, n)) = known[value as usize]
+                && let Some((at, Known::Exact(n))) = known[value as usize]
                 && at == id
             {
                 self.blocks[id].terminator = Terminator::Jump(if n == 0 { no } else { yes });
@@ -926,7 +958,7 @@ impl Function {
                         .find(|(bits, _)| bits & mask == n & mask)
                         .map_or(otherwise, |&(_, to)| to)
                 };
-                if let Some((at, n)) = known[value as usize]
+                if let Some((at, Known::Exact(n))) = known[value as usize]
                     && at == id
                 {
                     self.blocks[id].terminator = Terminator::Jump(target(n));
