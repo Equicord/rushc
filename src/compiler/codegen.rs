@@ -69,6 +69,7 @@ struct Module<'a, 's> {
     symbols: Map<(Source, Args), SymbolId>,
     vtables: Map<(Ty, Ty), SymbolId>,
     constants: Map<Const, SymbolId>,
+    scalars: Map<SymbolId, (u32, u64)>,
     locations: Map<u32, SymbolId>,
     signatures: Map<(ItemId, Args), Signature>,
     helpers: Map<String, SymbolId>,
@@ -86,11 +87,11 @@ struct Lowered {
 }
 
 impl Lowered {
-    fn optimize(mut self) -> Function {
+    fn optimize(mut self, module: &Module) -> Function {
         self.function
             .forward_arguments(&self.by_value, self.param_insts);
         self.function.promote_slots();
-        self.function.fold_constants();
+        self.function.fold_constants(&module.scalars);
         self.function.fold_stack_addresses();
         self.function
     }
@@ -412,6 +413,12 @@ impl Module<'_, '_> {
         let mut refs = Vec::new();
         self.encode(value, &mut data, &mut refs, 0)?;
         let kind = if refs.is_empty() {
+            if matches!(layout.size, 1 | 2 | 4 | 8) {
+                let mut bytes = [0; 8];
+                bytes[..data.len()].copy_from_slice(&data);
+                self.scalars
+                    .insert(symbol, (data.len() as u32, u64::from_le_bytes(bytes)));
+            }
             SectionKind::ReadOnly
         } else {
             SectionKind::ReadOnlyWithRelocs
@@ -1392,7 +1399,7 @@ pub fn generate(
                     inlined.push((item, owner.filter(|_| defer)));
                 }
             });
-            let function = lowered.optimize();
+            let function = lowered.optimize(&module);
             if let Some(item) = owner
                 && let Some(leaf) = function.leaf()
                 && !types
@@ -1446,6 +1453,7 @@ impl<'a, 's> Module<'a, 's> {
             symbols: Map::default(),
             vtables: Map::default(),
             constants: Map::default(),
+            scalars: Map::default(),
             locations: Map::default(),
             signatures: Map::default(),
             helpers: Map::default(),

@@ -347,7 +347,7 @@ impl Plan {
             let before = module.unit.symbol_count();
             let lowered = module.lower(&body, args, signature, &name, release)?;
             let function = if release {
-                lowered.optimize()
+                lowered.optimize(&module)
             } else {
                 lowered.function
             };

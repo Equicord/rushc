@@ -288,6 +288,87 @@ fn fold_private_copy_chains() {
 }
 
 #[test]
+fn fold_only_matching_constant_loads() {
+    let addr = |base, offset| Addr {
+        base,
+        index: None,
+        offset,
+    };
+    let load = |out, offset, volatile| Inst::Load {
+        out,
+        addr: addr(Base::Reg(1), offset),
+        volatile,
+    };
+    let mut function = Function {
+        signature: 0,
+        features: Features(0),
+        params: vec![],
+        regs: vec![Type::I64, Type::I64, Type::I32, Type::I16, Type::I64],
+        slots: vec![],
+        blocks: vec![Block {
+            insts: 0..9,
+            terminator: Terminator::Return(List::default()),
+            ..Block::default()
+        }],
+        pads: vec![],
+        insts: vec![
+            Inst::Address {
+                out: 0,
+                addr: addr(Base::Symbol(7), 0),
+            },
+            Inst::Copy {
+                out: 1,
+                value: Value::Reg(0),
+            },
+            load(2, 0, false),
+            Inst::Convert {
+                out: 4,
+                op: Convert::ZeroExtend,
+                value: 2,
+            },
+            load(2, 0, true),
+            load(3, 0, false),
+            load(2, 1, false),
+            Inst::Address {
+                out: 1,
+                addr: addr(Base::Symbol(8), 0),
+            },
+            load(2, 0, false),
+        ],
+        values: vec![],
+        cases: vec![],
+        bytes: vec![],
+        signatures: vec![Signature {
+            convention: Convention::Rust,
+            params: vec![],
+            results: vec![],
+            fixed: None,
+        }],
+        asms: vec![],
+        frame: FrameUse::Normal,
+    };
+    let original = function.insts.clone();
+    let value = 0x8000_0042;
+    function.fold_constants(&[(7, (4, value))].into_iter().collect());
+    function.check().unwrap();
+    assert_eq!(
+        function.insts[2],
+        Inst::Copy {
+            out: 2,
+            value: Value::Bits(value)
+        }
+    );
+    assert_eq!(
+        function.insts[3],
+        Inst::Copy {
+            out: 4,
+            value: Value::Bits(value)
+        }
+    );
+    assert_eq!(function.insts[4..], original[4..]);
+}
+
+#[test]
 fn release_optimizations_preserve_results() {
     let options = Options {
         os: Os::Linux,
@@ -312,7 +393,7 @@ fn release_optimizations_preserve_results() {
             function.promote_slots();
             promoted |= function.regs.len() != regs;
             let insts = function.insts.clone();
-            function.fold_constants();
+            function.fold_constants(&Default::default());
             function.fold_stack_addresses();
             function.check().unwrap();
             folded_constants |= function.insts != insts;

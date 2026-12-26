@@ -840,11 +840,12 @@ impl Addr {
 }
 
 impl Function {
-    pub fn fold_constants(&mut self) {
+    pub fn fold_constants(&mut self, scalars: &super::ty::Map<SymbolId, (u32, u64)>) {
         #[derive(Clone, Copy)]
         enum Known {
             Exact(u64),
             AtMost(u64),
+            Address(SymbolId),
         }
         let mut known = vec![None; self.regs.len()];
         for id in 0..self.blocks.len() {
@@ -857,20 +858,52 @@ impl Function {
                 };
                 let bits = |value| match fact(value)? {
                     Known::Exact(n) => Some(n),
-                    Known::AtMost(_) => None,
+                    Known::AtMost(_) | Known::Address(_) => None,
                 };
                 let folded = match inst {
+                    Inst::Address {
+                        out,
+                        addr:
+                            Addr {
+                                base: Base::Symbol(symbol),
+                                offset: 0,
+                                index: None,
+                            },
+                    } => {
+                        known[out as usize] = Some((id, Known::Address(symbol)));
+                        continue;
+                    }
+                    Inst::Load {
+                        out,
+                        addr:
+                            Addr {
+                                base: Base::Reg(r),
+                                offset: 0,
+                                index: None,
+                            },
+                        volatile: false,
+                    } if let Some(Known::Address(symbol)) = fact(Value::Reg(r)) => scalars
+                        .get(&symbol)
+                        .filter(|(size, _)| *size == self.regs[out as usize].bytes())
+                        .map(|&(_, n)| (out, n)),
                     Inst::Convert {
                         op: Convert::ZeroExtend,
                         out,
                         value,
                     } => {
-                        let mask = u64::MAX >> (64 - self.regs[value as usize].bytes() * 8);
-                        let n = fact(Value::Reg(value)).unwrap_or(Known::AtMost(mask));
-                        known[out as usize] = Some((id, n));
-                        continue;
+                        let value = fact(Value::Reg(value)).unwrap_or_else(|| {
+                            Known::AtMost(u64::MAX >> (64 - self.regs[value as usize].bytes() * 8))
+                        });
+                        if let Known::Exact(n) = value {
+                            Some((out, n))
+                        } else {
+                            known[out as usize] = Some((id, value));
+                            continue;
+                        }
                     }
-                    Inst::Copy { out, value } if let Some(n @ Known::AtMost(_)) = fact(value) => {
+                    Inst::Copy { out, value }
+                        if let Some(n @ (Known::AtMost(_) | Known::Address(_))) = fact(value) =>
+                    {
                         known[out as usize] = Some((id, n));
                         continue;
                     }
