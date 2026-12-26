@@ -114,7 +114,7 @@ impl Function {
             || self.regs.len() > 64
             || self.features.0 != 0
             || sig.convention != Convention::Rust
-            || sig.results.is_empty() != indirect
+            || indirect && !sig.results.is_empty()
             || sig.results.len() > 2
             || sig.params[usize::from(indirect)..]
                 .iter()
@@ -140,6 +140,12 @@ impl Function {
             visited |= 1 << at;
             let block = &self.blocks[at];
             for mut op in self.insts[block.range()].iter().copied() {
+                if matches!(
+                    op,
+                    Inst::CopyMemory { size: 0, .. } | Inst::FillMemory { size: 0, .. }
+                ) {
+                    continue;
+                }
                 let dest = match op {
                     Inst::Store {
                         addr,

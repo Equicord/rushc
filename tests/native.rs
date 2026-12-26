@@ -733,6 +733,12 @@ fn main() -> i32 {{
         pub fn snapshot(input: &[u64; 32]) -> [u64; 32] {
             *input
         }
+        #[derive(Clone)]
+        pub struct Empty;
+        pub fn mark(count: &mut u64) -> Empty {
+            *count += 1;
+            Empty
+        }
         pub fn send(words: [u64; 32], f: fn([u64; 32], u64) -> u64) -> u64 {
             f(words, 5)
         }
@@ -831,6 +837,9 @@ fn main() -> i32 {{
             let mut input = std::hint::black_box([17u64; 32]);
             input[31] = 42;
             let saved = numbers::snapshot(&input);
+            let mut count = 0;
+            let _empty = numbers::mark(&mut count).clone();
+            assert_eq!(count, 1);
             input[31] = 0;
             assert_eq!((saved[0], saved[31], input[31]), (17, 42, 0));
             assert_eq!(numbers::send(saved, numbers::change), 47);
