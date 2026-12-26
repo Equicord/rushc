@@ -177,11 +177,36 @@ impl Function {
                 if indirect && !stores.is_empty() {
                     return None;
                 }
+                if let Inst::Copy {
+                    out,
+                    value: Value::Reg(r),
+                } = op
+                {
+                    regs[out as usize] = regs[r as usize];
+                    continue;
+                }
+                let dest = (self.params.len() + ops.len()) as Reg;
+                let out = op.remap(&regs, dest)? as usize;
+                if branch.is_some()
+                    && stores.is_empty()
+                    && let Inst::Load { addr, .. } = op
+                {
+                    let index = ops.iter().position(|&(prior, ty)| {
+                        ty == self.regs[out]
+                            && matches!(prior, Inst::Load { addr: old, .. } if old == addr)
+                    })?;
+                    regs[out] = Some((self.params.len() + index) as Reg);
+                    continue;
+                }
                 if branch.is_some()
                     && !matches!(
                         op,
                         Inst::Copy { .. }
                             | Inst::Address { .. }
+                            | Inst::Convert {
+                                op: Convert::Truncate,
+                                ..
+                            }
                             | Inst::Select { .. }
                             | Inst::Binary {
                                 op: Binary::Add
@@ -196,14 +221,8 @@ impl Function {
                 {
                     return None;
                 }
-                let dest = (self.params.len() + ops.len()) as Reg;
-                let out = op.remap(&regs, dest)? as usize;
                 regs[out] = Some(match op {
-                    Inst::Copy {
-                        value: Value::Reg(r),
-                        ..
-                    }
-                    | Inst::Address {
+                    Inst::Address {
                         addr:
                             Addr {
                                 base: Base::Reg(r),
@@ -213,7 +232,7 @@ impl Function {
                         ..
                     } => r,
                     _ => {
-                        if ops.len() == 10 {
+                        if ops.len() == 12 {
                             return None;
                         }
                         ops.push((op, self.regs[out]));
@@ -232,7 +251,7 @@ impl Function {
                         } = ops[i].0
                     {
                         if bit == 0 { no } else { yes }
-                    } else if branch.is_none() && sig.results.len() == 1 {
+                    } else if branch.is_none() && !sig.results.is_empty() {
                         branch = Some((test, no, regs, visited));
                         yes
                     } else {
@@ -245,29 +264,38 @@ impl Function {
                     if let Some(value) = &mut result {
                         value.remap(&regs)?;
                     }
-                    let mut second = results.get(1).copied();
-                    if let Some(value) = &mut second {
+                    let mut second = results.get(1).copied().and_then(|mut value| {
                         value.remap(&regs)?;
-                    }
+                        Some(value)
+                    });
                     if let Some((test, no, saved, seen)) = branch {
-                        let Some(yes) = first else {
-                            first = result;
+                        let Some((yes, other)) = first else {
+                            first = Some((result?, second));
                             regs = saved;
                             visited = seen;
                             at = no as usize;
                             continue;
                         };
-                        let out = (self.params.len() + ops.len()) as Reg;
-                        ops.push((
-                            Inst::Select {
-                                out,
-                                test,
-                                yes,
-                                no: result?,
-                            },
-                            sig.results[0].ty,
-                        ));
-                        result = Some(Value::Reg(out));
+                        if other.is_some() && second.is_some() && other != second {
+                            return None;
+                        }
+                        second = second.or(other);
+                        if result != Some(yes) {
+                            let out = (self.params.len() + ops.len()) as Reg;
+                            ops.push((
+                                Inst::Select {
+                                    out,
+                                    test,
+                                    yes,
+                                    no: result?,
+                                },
+                                sig.results[0].ty,
+                            ));
+                            result = Some(Value::Reg(out));
+                        }
+                    }
+                    if sig.results.len() == 2 && second.is_none() {
+                        return None;
                     }
                     return Some(Leaf {
                         signature: sig.clone(),

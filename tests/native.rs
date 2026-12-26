@@ -722,6 +722,15 @@ fn main() -> i32 {{
             let i = index as usize;
             (table[i], i < 255)
         }
+        pub fn choose_pair(value: &mut u64, take: bool) -> (u64, u64) {
+            let old = *value;
+            if take {
+                *value = old + 1;
+                (old, *value)
+            } else {
+                (old, 0)
+            }
+        }
         pub fn take_if(value: &mut i32, take: bool) -> i32 {
             let old = *value;
             if take {
@@ -878,6 +887,16 @@ fn main() -> i32 {{
             table[255] = 42;
             assert_eq!(numbers::lookup(&table, std::hint::black_box(255)), (42, false));
             assert_eq!(numbers::lookup(&table, std::hint::black_box(254)), (0, true));
+            let mut value = std::hint::black_box(9u64);
+            assert_eq!(numbers::choose_pair(&mut value, false), (9, 0));
+            assert_eq!(numbers::choose_pair(&mut value, true), (9, 10));
+            assert_eq!(value, 10);
+            let mut range = std::hint::black_box(65533u16..65535);
+            assert_eq!(range.next(), Some(65533));
+            assert_eq!(range.next(), Some(65534));
+            assert_eq!(range.next(), None);
+            assert_eq!(range.next(), None);
+            assert_eq!(range.start, 65535);
             let mut iter = bytes.iter();
             for expected in [2, 4, 6, 8, 10] {
                 assert_eq!(iter.next(), Some(&expected));
