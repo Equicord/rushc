@@ -265,6 +265,13 @@ fn fold_private_copy_chains() {
             joined.forward_arguments(&[0], 1);
             joined.check().unwrap();
             assert_eq!(joined.insts, original);
+            joined.slots.push(Slot { size: 8, align: 8 });
+            joined.insts.push(address(slot(5)));
+            joined.blocks[2].insts = 5..6;
+            joined.fold_stack_addresses();
+            joined.check().unwrap();
+            assert!(joined.blocks[2].range().is_empty());
+            assert_eq!(joined.slots[5].size, 0);
             split.forward_arguments(&[0], 1);
             split.check().unwrap();
             assert_eq!(split.insts, [middle, address(input), call]);

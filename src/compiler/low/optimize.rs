@@ -667,6 +667,25 @@ impl Function {
                 self.defs(&inst, |r| defined[r as usize] = Some(i));
             }
         }
+        if self.blocks.len() > 1 && self.pads.is_empty() {
+            let mut reachable = vec![false; self.blocks.len()];
+            let mut pending = vec![0];
+            reachable[0] = true;
+            while let Some(id) = pending.pop() {
+                self.successors(id, |next| {
+                    if !reachable[next as usize] {
+                        reachable[next as usize] = true;
+                        pending.push(next);
+                    }
+                });
+            }
+            for (block, live) in self.blocks.iter_mut().zip(reachable) {
+                if !live {
+                    remove[block.range()].fill(true);
+                    block.terminator = Terminator::Unreachable;
+                }
+            }
+        }
         if !remove.contains(&true) {
             return;
         }
