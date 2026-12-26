@@ -85,6 +85,7 @@ struct Lower<'a, 'b, 's> {
     release: bool,
     args: Args,
     locals: Vec<(Home, Ty)>,
+    by_value: Vec<usize>,
     conditional_drops: Vec<(Inst, u32)>,
     caller: Option<Reg>,
     function: Function,
@@ -1459,6 +1460,7 @@ impl<'a, 's> Module<'a, 's> {
             release,
             args,
             locals: Vec::with_capacity(body.vars.len()),
+            by_value: Vec::new(),
             conditional_drops: Vec::new(),
             caller: None,
             function: Function {
@@ -1768,6 +1770,7 @@ impl Lower<'_, '_, '_> {
             self.function.params.push(reg);
             self.caller = Some(reg);
         }
+        let param_insts = self.function.insts.len();
         let mut start = 0;
         for block in &body.blocks {
             let terminator = 'lower: {
@@ -1919,6 +1922,9 @@ impl Lower<'_, '_, '_> {
                 ..Block::default()
             });
             start += 1;
+        }
+        if self.release && convention == Convention::Rust {
+            self.function.forward_arguments(&self.by_value, param_insts);
         }
         Ok(())
     }
@@ -5834,7 +5840,13 @@ ret"
                     } else if self.module.scalar_type(ty).is_none() {
                         match arg {
                             Operand::Move(place) | Operand::Copy(place) => {
-                                values.push(self.address(place)?)
+                                values.push(self.address(place)?);
+                                if self.release
+                                    && sig.convention == Convention::Rust
+                                    && place.parts.is_empty()
+                                {
+                                    self.by_value.push(self.function.insts.len() - 1);
+                                }
                             }
                             Operand::Const(_) => {
                                 let storage = self.storage(ty)?;

@@ -733,6 +733,13 @@ fn main() -> i32 {{
         pub fn snapshot(input: &[u64; 32]) -> [u64; 32] {
             *input
         }
+        pub fn send(words: [u64; 32], f: fn([u64; 32], u64) -> u64) -> u64 {
+            f(words, 5)
+        }
+        pub fn change(mut words: [u64; 32], inc: u64) -> u64 {
+            words[31] += inc;
+            words[31]
+        }
         pub fn forward(f: fn(&[u64; 4]) -> [u64; 4], input: &[u64; 4]) -> [u64; 4] {
             f(input)
         }
@@ -826,6 +833,11 @@ fn main() -> i32 {{
             let saved = numbers::snapshot(&input);
             input[31] = 0;
             assert_eq!((saved[0], saved[31], input[31]), (17, 42, 0));
+            assert_eq!(numbers::send(saved, numbers::change), 47);
+            assert_eq!(saved[31], 42);
+            input[31] = 9;
+            assert_eq!(numbers::change(input, { input[31] = 6; input[31] }), 15);
+            assert_eq!(input[31], 6);
             let max = std::hint::black_box(u64::MAX);
             assert_eq!(max.overflowing_add(1), (0, true));
             assert_eq!(max.overflowing_sub(1), (u64::MAX - 1, false));

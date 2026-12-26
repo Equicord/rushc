@@ -211,6 +211,49 @@ fn fold_private_copy_chains() {
             asms: vec![],
             frame: FrameUse::Normal,
         };
+        let mut caller = f.clone();
+        let pointer = Param {
+            ty: Type::I64,
+            pass: Pass::Direct,
+            extend: Extend::None,
+        };
+        caller.params.push(1);
+        caller.regs.push(Type::I64);
+        caller.signatures[0].params.push(pointer);
+        caller.values.push(Value::Reg(0));
+        let input = Addr {
+            base: Base::Reg(1),
+            ..slot(0)
+        };
+        let address = |addr| Inst::Address { out: 0, addr };
+        let call = Inst::Call {
+            callee: Callee::Symbol(1),
+            signature: 0,
+            args: List { start: 0, len: 1 },
+            results: List::default(),
+            unwind: None,
+        };
+        caller.insts = vec![
+            Inst::CopyMemory {
+                from: input,
+                to: slot(0),
+                size: 840,
+                align: 1,
+            },
+            copy(0, 1),
+            middle,
+            address(slot(1)),
+            call,
+        ];
+        caller.blocks[0].insts = 0..5;
+        let original = caller.insts.clone();
+        caller.forward_arguments(&[3], 1);
+        caller.check().unwrap();
+        if folded {
+            assert_eq!(caller.insts, [middle, address(input), call]);
+        } else {
+            assert_eq!(caller.insts, original);
+        }
         f.fold_stack_addresses();
         f.check().unwrap();
         if folded {

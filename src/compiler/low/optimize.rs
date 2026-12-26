@@ -387,25 +387,83 @@ impl Function {
         }
     }
 
-    pub fn fold_stack_addresses(&mut self) {
-        if self.slots.is_empty() {
+    pub fn forward_arguments(&mut self, args: &[usize], param_insts: usize) {
+        if args.is_empty() || self.slots.is_empty() {
             return;
         }
-        let mut uses = vec![0; self.regs.len()];
-        let mut defs = vec![0; self.regs.len()];
-        for &r in &self.params {
-            defs[r as usize] += 1;
+        let uses = self.slot_uses();
+        let mut remove = vec![false; self.insts.len()];
+        let mut args = args.iter().copied().peekable();
+        for block in &self.blocks {
+            while let Some(i) = args.next_if(|&i| block.range().contains(&i)) {
+                let Inst::Address { out, mut addr } = self.insts[i] else {
+                    continue;
+                };
+                let Some(call) = (i + 1..block.range().end).find(|&j| {
+                    matches!(self.insts[j], Inst::Call { args, .. }
+                        if self.values[args.range()].contains(&Value::Reg(out)))
+                }) else {
+                    continue;
+                };
+                let start = block.range().start.max(i.saturating_sub(16));
+                for at in (start..i).rev() {
+                    let Base::Slot(s) = addr.base else { break };
+                    let slot = self.slots[s as usize];
+                    if uses[s as usize] != 2 || addr.offset != 0 || addr.index.is_some() {
+                        break;
+                    }
+                    let Inst::CopyMemory { from, to, size, .. } = self.insts[at] else {
+                        continue;
+                    };
+                    if to != addr || size != slot.size {
+                        continue;
+                    }
+                    let valid = match from.base {
+                        Base::Slot(src) => {
+                            self.slots[src as usize].align >= slot.align
+                                && (from.offset as u32).is_multiple_of(slot.align)
+                        }
+                        Base::Reg(_) => at < param_insts,
+                        _ => false,
+                    };
+                    if !valid
+                        || from.index.is_some()
+                        || !self.insts[at + 1..call].iter().all(|op| match op {
+                            Inst::CopyMemory { to, .. }
+                            | Inst::Store {
+                                addr: to,
+                                volatile: false,
+                                ..
+                            } => matches!(to.base, Base::Slot(_)) && to.base != from.base,
+                            Inst::Copy { .. }
+                            | Inst::Address { .. }
+                            | Inst::Load {
+                                volatile: false, ..
+                            } => true,
+                            _ => false,
+                        })
+                    {
+                        break;
+                    }
+                    addr = from;
+                    self.insts[i] = Inst::Address { out, addr };
+                    remove[at] = true;
+                }
+            }
         }
-        let mut count = |r: Reg| uses[r as usize] += 1;
-        let mut copies = vec![0u32; self.slots.len()];
+        if remove.contains(&true) {
+            self.remove_insts(&remove);
+        }
+    }
+
+    fn slot_uses(&self) -> Vec<u32> {
+        let mut uses = vec![0u32; self.slots.len()];
         for inst in &self.insts {
-            self.uses(inst, &mut count);
-            self.defs(inst, |r| defs[r as usize] += 1);
             match *inst {
                 Inst::CopyMemory { from, to, .. } => {
                     for addr in [from, to] {
                         if let Base::Slot(s) = addr.base {
-                            copies[s as usize] += 1;
+                            uses[s as usize] += 1;
                         }
                     }
                 }
@@ -419,11 +477,40 @@ impl Function {
                 | Inst::ExchangeWide { addr, .. }
                 | Inst::FillMemory { to: addr, .. } => {
                     if let Base::Slot(s) = addr.base {
-                        copies[s as usize] = 3;
+                        uses[s as usize] += 1;
                     }
                 }
                 _ => {}
             }
+        }
+        uses
+    }
+
+    fn remove_insts(&mut self, remove: &[bool]) {
+        let original = std::mem::take(&mut self.insts);
+        self.insts.reserve(original.len());
+        for block in &mut self.blocks {
+            let start = self.insts.len() as u32;
+            self.insts
+                .extend(block.range().filter(|&i| !remove[i]).map(|i| original[i]));
+            block.insts = start..self.insts.len() as u32;
+        }
+    }
+
+    pub fn fold_stack_addresses(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut uses = vec![0; self.regs.len()];
+        let mut defs = vec![0; self.regs.len()];
+        for &r in &self.params {
+            defs[r as usize] += 1;
+        }
+        let mut count = |r: Reg| uses[r as usize] += 1;
+        let copies = self.slot_uses();
+        for inst in &self.insts {
+            self.uses(inst, &mut count);
+            self.defs(inst, |r| defs[r as usize] += 1);
         }
         for block in &self.blocks {
             self.end_uses(&block.terminator, &mut count);
@@ -509,14 +596,7 @@ impl Function {
         if !remove.contains(&true) {
             return;
         }
-        let original = std::mem::take(&mut self.insts);
-        self.insts.reserve(original.len());
-        for block in &mut self.blocks {
-            let start = self.insts.len() as u32;
-            self.insts
-                .extend(block.range().filter(|&i| !remove[i]).map(|i| original[i]));
-            block.insts = start..self.insts.len() as u32;
-        }
+        self.remove_insts(&remove);
         self.promote_slots();
     }
 
