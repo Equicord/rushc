@@ -103,6 +103,34 @@ impl Inst {
 }
 
 impl Function {
+    pub fn merge_blocks(&mut self) {
+        if self.blocks.len() < 2 || !self.pads.is_empty() || !self.asms.is_empty() {
+            return;
+        }
+        let mut incoming = vec![0u32; self.blocks.len()];
+        for id in 0..self.blocks.len() {
+            self.successors(id as BlockId, |to| incoming[to as usize] += 1);
+        }
+        for id in (0..self.blocks.len()).rev() {
+            let Terminator::Jump(to) = self.blocks[id].terminator else {
+                continue;
+            };
+            let to = to as usize;
+            if to <= id || incoming[to] != 1 {
+                continue;
+            }
+            let (before, after) = self.blocks.split_at_mut(to);
+            let prev = &mut before[id];
+            let next = &mut after[0];
+            if prev.insts.end == next.insts.start {
+                prev.insts.end = next.insts.end;
+                prev.terminator = next.terminator;
+                next.insts.start = next.insts.end;
+                next.terminator = Terminator::Unreachable;
+            }
+        }
+    }
+
     pub fn leaf(&self) -> Option<Leaf> {
         let sig = &self.signatures[self.signature as usize];
         let indirect = sig

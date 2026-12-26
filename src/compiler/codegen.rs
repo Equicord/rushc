@@ -91,6 +91,7 @@ impl Lowered {
         self.function
             .forward_arguments(&self.by_value, self.param_insts);
         self.function.promote_slots();
+        self.function.merge_blocks();
         self.function.fold_constants(&module.scalars);
         self.function.fold_stack_addresses();
         self.function

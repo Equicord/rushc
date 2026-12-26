@@ -263,7 +263,9 @@ fn fold_private_copy_chains() {
                 ..Block::default()
             });
             joined.forward_arguments(&[0], 1);
+            joined.merge_blocks();
             joined.check().unwrap();
+            assert_eq!(joined.blocks[0].terminator, Terminator::Jump(1));
             assert_eq!(joined.insts, original);
             joined.slots.push(Slot { size: 8, align: 8 });
             joined.insts.push(address(slot(5)));
@@ -273,7 +275,10 @@ fn fold_private_copy_chains() {
             assert!(joined.blocks[2].range().is_empty());
             assert_eq!(joined.slots[5].size, 0);
             split.forward_arguments(&[0], 1);
+            split.merge_blocks();
             split.check().unwrap();
+            assert_eq!(split.blocks[0].range(), 0..3);
+            assert!(split.blocks[1].range().is_empty());
             assert_eq!(split.insts, [middle, address(input), call]);
         }
         caller.forward_arguments(&[0], 1);
@@ -400,6 +405,7 @@ fn release_optimizations_preserve_results() {
             function.promote_slots();
             promoted |= function.regs.len() != regs;
             let insts = function.insts.clone();
+            function.merge_blocks();
             function.fold_constants(&Default::default());
             function.fold_stack_addresses();
             function.check().unwrap();
