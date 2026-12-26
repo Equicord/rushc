@@ -3,6 +3,15 @@ use crate::compiler::ty::Map;
 
 pub struct Leaf {
     signature: Signature,
+    body: Body,
+}
+
+enum Body {
+    Simple(Simple),
+    Branches(Box<Function>),
+}
+
+struct Simple {
     ops: Vec<(Inst, Type)>,
     result: Option<Value>,
     second: Option<Value>,
@@ -48,7 +57,7 @@ impl Inst {
         }
     }
 
-    fn remap(&mut self, regs: &[Option<Reg>], dest: Reg) -> Option<Reg> {
+    fn remap(&mut self, regs: &[Option<Reg>], dest: Option<Reg>) -> Option<Reg> {
         let out = match self {
             Inst::Copy { out, value } => {
                 value.remap(regs)?;
@@ -98,6 +107,7 @@ impl Inst {
             }
             _ => return None,
         };
+        let dest = dest.or_else(|| regs[*out as usize])?;
         Some(std::mem::replace(out, dest))
     }
 }
@@ -150,6 +160,43 @@ impl Function {
         {
             return None;
         }
+        let body = if let Some(simple) = self.simple_leaf(sig, indirect) {
+            Body::Simple(simple)
+        } else {
+            if indirect
+                || sig.results.len() != 1
+                || !self.pads.is_empty()
+                || !self.insts.iter().any(|i| matches!(i, Inst::Load { .. }))
+            {
+                return None;
+            }
+            let mut tests = 0;
+            for block in &self.blocks {
+                match block.terminator {
+                    Terminator::Test { .. } => tests += 1,
+                    Terminator::Jump(_)
+                    | Terminator::Return(_)
+                    | Terminator::Unreachable
+                    | Terminator::Trap => {}
+                    _ => return None,
+                }
+            }
+            if !(1..=2).contains(&tests) {
+                return None;
+            }
+            let regs = std::array::from_fn::<_, 64, _>(|i| Some(i as Reg));
+            for mut op in self.insts.iter().copied() {
+                op.remap(&regs, None)?;
+            }
+            Body::Branches(Box::new(self.clone()))
+        };
+        Some(Leaf {
+            signature: sig.clone(),
+            body,
+        })
+    }
+
+    fn simple_leaf(&self, sig: &Signature, indirect: bool) -> Option<Simple> {
         let mut regs = [None; 64];
         for (i, &r) in self.params.iter().enumerate() {
             regs[r as usize] = Some(i as Reg);
@@ -214,7 +261,7 @@ impl Function {
                     return None;
                 }
                 let dest = (self.params.len() + ops.len()) as Reg;
-                let out = op.remap(&regs, dest)? as usize;
+                let out = op.remap(&regs, Some(dest))? as usize;
                 if let Inst::Copy { value: Value::Bits(bits), .. } = op
                     && let Some(index) = ops.iter().position(|&(prior, ty)| {
                         ty == self.regs[out]
@@ -338,8 +385,7 @@ impl Function {
                     if sig.results.len() == 2 && second.is_none() {
                         return None;
                     }
-                    return Some(Leaf {
-                        signature: sig.clone(),
+                    return Some(Simple {
                         ops,
                         result,
                         second,
@@ -395,6 +441,62 @@ impl Function {
                 };
                 record(symbol);
                 regs.clear();
+                let simple = match &f.body {
+                    Body::Simple(simple) => simple,
+                    Body::Branches(body) => {
+                        let base = self.blocks.len() as BlockId;
+                        let resume = base + body.blocks.len() as BlockId;
+                        for &ty in &body.regs {
+                            regs.push(Some(self.regs.len() as Reg));
+                            self.regs.push(ty);
+                        }
+                        for (&r, &value) in body.params.iter().zip(&self.values[args.range()]) {
+                            self.insts.push(Inst::Copy {
+                                out: regs[r as usize].unwrap(),
+                                value,
+                            });
+                        }
+                        let block = &mut self.blocks[id];
+                        block.insts = start..self.insts.len() as u32;
+                        let tail = block.clone();
+                        block.terminator = Terminator::Jump(base);
+                        for part in &body.blocks {
+                            start = self.insts.len() as u32;
+                            for mut op in body.insts[part.range()].iter().copied() {
+                                op.remap(&regs, None).unwrap();
+                                self.insts.push(op);
+                            }
+                            let terminator = match part.terminator {
+                                Terminator::Jump(to) => Terminator::Jump(base + to),
+                                Terminator::Test { value, yes, no } => Terminator::Test {
+                                    value: regs[value as usize].unwrap(),
+                                    yes: base + yes,
+                                    no: base + no,
+                                },
+                                Terminator::Return(list) => {
+                                    let mut value = body.values[list.start as usize];
+                                    value.remap(&regs).unwrap();
+                                    self.insts.push(Inst::Copy {
+                                        out: out.unwrap(),
+                                        value,
+                                    });
+                                    Terminator::Jump(resume)
+                                }
+                                end => end,
+                            };
+                            self.blocks.push(Block {
+                                insts: start..self.insts.len() as u32,
+                                terminator,
+                                pad: tail.pad,
+                                cold: tail.cold || part.cold,
+                            });
+                        }
+                        self.blocks.push(tail);
+                        start = self.insts.len() as u32;
+                        id = resume as usize;
+                        continue;
+                    }
+                };
                 for (&value, param) in self.values[args.range()].iter().zip(&f.signature.params) {
                     let r = match value {
                         Value::Reg(r) => r,
@@ -407,19 +509,19 @@ impl Function {
                     };
                     regs.push(Some(r));
                 }
-                for &(mut op, ty) in &f.ops {
+                for &(mut op, ty) in &simple.ops {
                     let dest = self.regs.len() as Reg;
-                    op.remap(&regs, dest).unwrap();
+                    op.remap(&regs, Some(dest)).unwrap();
                     regs.push(Some(dest));
                     self.regs.push(ty);
                     self.insts.push(op);
                 }
                 let before = self.insts.len() as u32;
-                for mut store in f.stores.iter().copied() {
+                for mut store in simple.stores.iter().copied() {
                     store.remap_store(&regs).unwrap();
                     self.insts.push(store);
                 }
-                if let Some((test, on_true)) = f.store_if {
+                if let Some((test, on_true)) = simple.store_if {
                     let write = self.blocks.len() as BlockId;
                     let resume = write + 1;
                     let block = &mut self.blocks[id];
@@ -439,11 +541,11 @@ impl Function {
                     self.blocks.push(tail);
                     id = resume as usize;
                 }
-                let Some((mut value, out)) = f.result.zip(out) else {
+                let Some((mut value, out)) = simple.result.zip(out) else {
                     continue;
                 };
                 value.remap(&regs).unwrap();
-                if let Some((mut second, other)) = f.second.zip(other) {
+                if let Some((mut second, other)) = simple.second.zip(other) {
                     second.remap(&regs).unwrap();
                     if second == Value::Reg(out) {
                         let temp = self.regs.len() as Reg;

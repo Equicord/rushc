@@ -797,6 +797,13 @@ fn main() -> i32 {{
         pub fn read(value: *const i32) -> i32 {
             if value.is_null() { 0 } else { unsafe { *value } }
         }
+        pub fn at(bytes: &[u8], index: usize) -> u8 {
+            match bytes.get(index) {
+                Some(&n) => n,
+                None if index == bytes.len() => 7,
+                None => 9,
+            }
+        }
     "#;
     fs::write(dir.join("math/src/lib.rs"), math).unwrap();
     let output = compile.output().unwrap();
@@ -958,6 +965,11 @@ fn main() -> i32 {{
             assert_eq!(numbers::sum(n, n), 2);
             assert_eq!(numbers::read(std::ptr::null()), 0);
             assert_eq!(numbers::read(&n), 9);
+            for (index, expected) in [(0, 2), (4, 10), (5, 7), (usize::MAX, 9)] {
+                let index = std::hint::black_box(index);
+                assert_eq!(numbers::at(&bytes, index), expected);
+                assert_eq!(numbers::at(&[], index), if index == 0 { 7 } else { 9 });
+            }
             numbers::sum(pair.0 as i32, pair.1 as i32)
         }"#,
     )
