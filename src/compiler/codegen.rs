@@ -1940,6 +1940,57 @@ impl Lower<'_, '_, '_> {
             });
             start += 1;
         }
+        if self.release
+            && convention == Convention::Rust
+            && param_insts == 1
+            && self.function.signatures[0].params[0].pass == Pass::ResultAddress
+            && self.function.blocks[0].range().end == self.function.insts.len()
+            && let [Inst::CopyMemory { from, to, size, .. }, moves @ ..] = &self.function.insts[..]
+        {
+            let mut source = *from;
+            let mut temp = *to;
+            let mut bytes = *size;
+            for inst in moves {
+                let Inst::CopyMemory { from, to, size, .. } = *inst else {
+                    return Ok(param_insts);
+                };
+                if !matches!(temp.base, Base::Slot(_))
+                    || from.base != temp.base
+                    || from.index.is_some()
+                    || to.index.is_some()
+                    || to.offset != 0
+                    || from.offset < 0
+                    || from.offset as u64 + size as u64 > bytes as u64
+                {
+                    return Ok(param_insts);
+                }
+                source.offset += from.offset;
+                temp = to;
+                bytes = size;
+            }
+            if bytes > 128 && temp.base == Base::Reg(self.function.params[0]) {
+                let out = self.reg(Type::I64);
+                self.function.insts.clear();
+                self.function
+                    .insts
+                    .push(Inst::Address { out, addr: source });
+                let ptr = Ty::USIZE();
+                self.helper(
+                    "memmove",
+                    None,
+                    &[
+                        (Value::Reg(self.function.params[0]), ptr),
+                        (Value::Reg(out), ptr),
+                        (Value::Bits(bytes as u64), ptr),
+                    ],
+                    ptr,
+                )?;
+                self.function.blocks[0].insts = 0..2;
+                for block in &mut self.function.blocks[1..] {
+                    block.insts = 2..2;
+                }
+            }
+        }
         Ok(param_insts)
     }
 

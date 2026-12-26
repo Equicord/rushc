@@ -733,6 +733,14 @@ fn main() -> i32 {{
         pub fn snapshot(input: &[u64; 32]) -> [u64; 32] {
             *input
         }
+        #[repr(C)]
+        pub struct Record(pub u64, pub [u64; 32]);
+        pub fn payload(record: Record) -> [u64; 32] {
+            record.1
+        }
+        pub fn identity(words: [u64; 32]) -> [u64; 32] {
+            words
+        }
         #[derive(Clone)]
         pub struct Empty;
         pub fn mark(count: &mut u64) -> Empty {
@@ -837,6 +845,9 @@ fn main() -> i32 {{
             let mut input = std::hint::black_box([17u64; 32]);
             input[31] = 42;
             let saved = numbers::snapshot(&input);
+            let words = numbers::payload(numbers::Record(99, saved));
+            assert_eq!(words, saved);
+            assert_eq!(numbers::identity(words), saved);
             let mut count = 0;
             let _empty = numbers::mark(&mut count).clone();
             assert_eq!(count, 1);
