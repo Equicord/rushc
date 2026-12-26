@@ -905,6 +905,10 @@ fn main() -> i32 {{
             let mut index = std::hint::black_box(1usize);
             assert_eq!(numbers::advance(&mut index), 1);
             assert_eq!(index, 2);
+            let mut iter = std::hint::black_box([[7u64; 7], [9; 7]]).into_iter();
+            assert_eq!(iter.next(), Some([7; 7]));
+            assert_eq!(iter.next(), Some([9; 7]));
+            assert_eq!(iter.next(), None);
             let mut iter = bytes.iter();
             for expected in [2, 4, 6, 8, 10] {
                 assert_eq!(iter.next(), Some(&expected));

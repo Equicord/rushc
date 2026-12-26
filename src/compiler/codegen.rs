@@ -1382,7 +1382,12 @@ pub fn generate(
             lowered.function.inline_leaves(&leaves);
             let function = lowered.optimize();
             let types = &module.program.solver.types;
-            if let Source::Item(item) = source
+            let owner = match source {
+                Source::Item(item) => Some(item),
+                Source::Closure(id) => Some(module.program.solver.closures[id as usize].owner),
+                _ => None,
+            };
+            if let Some(item) = owner
                 && types.crate_of(item) != module.program.krate
                 && let Some(leaf) = function.leaf()
                 && !types
