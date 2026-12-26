@@ -187,6 +187,15 @@ impl Function {
                 }
                 let dest = (self.params.len() + ops.len()) as Reg;
                 let out = op.remap(&regs, dest)? as usize;
+                if let Inst::Copy { value: Value::Bits(bits), .. } = op
+                    && let Some(index) = ops.iter().position(|&(prior, ty)| {
+                        ty == self.regs[out]
+                            && matches!(prior, Inst::Copy { value: Value::Bits(n), .. } if n == bits)
+                    })
+                {
+                    regs[out] = Some((self.params.len() + index) as Reg);
+                    continue;
+                }
                 if branch.is_some()
                     && stores.is_empty()
                     && let Inst::Load { addr, .. } = op
@@ -204,7 +213,11 @@ impl Function {
                         Inst::Copy { .. }
                             | Inst::Address { .. }
                             | Inst::Convert {
-                                op: Convert::Truncate,
+                                op: Convert::Truncate | Convert::ZeroExtend | Convert::SignExtend,
+                                ..
+                            }
+                            | Inst::Compare {
+                                ty: Type::I8 | Type::I16 | Type::I32 | Type::I64,
                                 ..
                             }
                             | Inst::Select { .. }
