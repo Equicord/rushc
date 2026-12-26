@@ -338,7 +338,12 @@ impl Plan {
             let name = module.program.solver.types.path_text(item);
             let signature = module.signature(item, args)?;
             let before = module.unit.symbol_count();
-            let function = module.lower(&body, args, signature, &name, release)?;
+            let lowered = module.lower(&body, args, signature, &name, release)?;
+            let function = if release {
+                lowered.optimize()
+            } else {
+                lowered.function
+            };
             if module.unit.symbol_count() - before != module.pending.len()
                 || module.program.used_type_id
             {

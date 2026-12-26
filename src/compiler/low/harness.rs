@@ -247,7 +247,29 @@ fn fold_private_copy_chains() {
         ];
         caller.blocks[0].insts = 0..5;
         let original = caller.insts.clone();
-        caller.forward_arguments(&[3], 1);
+        if folded {
+            let mut split = caller.clone();
+            split.blocks[0].insts = 0..3;
+            split.blocks[0].terminator = Terminator::Jump(1);
+            split.blocks.push(Block {
+                insts: 3..5,
+                terminator: Terminator::Return(List::default()),
+                ..Block::default()
+            });
+            let mut joined = split.clone();
+            joined.blocks.push(Block {
+                insts: 5..5,
+                terminator: Terminator::Jump(1),
+                ..Block::default()
+            });
+            joined.forward_arguments(&[0], 1);
+            joined.check().unwrap();
+            assert_eq!(joined.insts, original);
+            split.forward_arguments(&[0], 1);
+            split.check().unwrap();
+            assert_eq!(split.insts, [middle, address(input), call]);
+        }
+        caller.forward_arguments(&[0], 1);
         caller.check().unwrap();
         if folded {
             assert_eq!(caller.insts, [middle, address(input), call]);

@@ -79,13 +79,30 @@ struct Module<'a, 's> {
     entry: Option<ItemId>,
 }
 
+struct Lowered {
+    function: Function,
+    by_value: Vec<Reg>,
+    param_insts: usize,
+}
+
+impl Lowered {
+    fn optimize(mut self) -> Function {
+        self.function
+            .forward_arguments(&self.by_value, self.param_insts);
+        self.function.promote_slots();
+        self.function.fold_constants();
+        self.function.fold_stack_addresses();
+        self.function
+    }
+}
+
 struct Lower<'a, 'b, 's> {
     module: &'a mut Module<'b, 's>,
     body: &'a mir::Body,
     release: bool,
     args: Args,
     locals: Vec<(Home, Ty)>,
-    by_value: Vec<usize>,
+    by_value: Vec<Reg>,
     conditional_drops: Vec<(Inst, u32)>,
     caller: Option<Reg>,
     function: Function,
@@ -1333,7 +1350,7 @@ pub fn generate(
             let before = module.unit.symbol_count();
             let pending = module.pending.len();
             let start = timing.then(std::time::Instant::now);
-            let function = module.lower(&body, args, signature, &name, release)?;
+            let lowered = module.lower(&body, args, signature, &name, release)?;
             if let Some(start) = start {
                 lowering += start.elapsed();
             }
@@ -1346,9 +1363,9 @@ pub fn generate(
                     })
             });
             if release {
-                callers.push((pending, symbol, function, name, defer, source));
+                callers.push((pending, symbol, lowered, name, defer, source));
             } else {
-                backend.submit(&mut module.unit, symbol, function, name, defer)?;
+                backend.submit(&mut module.unit, symbol, lowered.function, name, defer)?;
             }
             compiled_count += 1;
             Ok(())
@@ -1361,9 +1378,9 @@ pub fn generate(
             failures.push(error);
         }
         while callers.last().is_some_and(|c| c.0 == module.pending.len()) {
-            let (_, symbol, mut function, name, defer, source) = callers.pop().unwrap();
-            function.inline_leaves(&leaves);
-            function.fold_stack_addresses();
+            let (_, symbol, mut lowered, name, defer, source) = callers.pop().unwrap();
+            lowered.function.inline_leaves(&leaves);
+            let function = lowered.optimize();
             let types = &module.program.solver.types;
             if let Source::Item(item) = source
                 && types.crate_of(item) != module.program.krate
@@ -1453,7 +1470,7 @@ impl<'a, 's> Module<'a, 's> {
         signature: Signature,
         name: &str,
         release: bool,
-    ) -> Result<Function> {
+    ) -> Result<Lowered> {
         let mut lower = Lower {
             module: self,
             body,
@@ -1480,15 +1497,15 @@ impl<'a, 's> Module<'a, 's> {
                 frame: FrameUse::Normal,
             },
         };
-        lower.build().map_err(|e| format!("{name}: {e}"))?;
-        let mut function = lower.function;
+        let param_insts = lower.build().map_err(|e| format!("{name}: {e}"))?;
+        let (function, by_value) = (lower.function, lower.by_value);
         diagnostics(self.program.solver.types.session)?;
         function.check().map_err(|e| format!("{name}: {e}"))?;
-        if release {
-            function.promote_slots();
-            function.fold_constants();
-        }
-        Ok(function)
+        Ok(Lowered {
+            function,
+            by_value,
+            param_insts,
+        })
     }
 
     fn finish(mut self) -> Result<NativeObject> {
@@ -1645,7 +1662,7 @@ impl Lower<'_, '_, '_> {
         }))
     }
 
-    fn build(&mut self) -> Result<()> {
+    fn build(&mut self) -> Result<usize> {
         let body = self.body;
         let convention = self.function.signatures[0].convention;
         let mut borrowed = vec![false; body.vars.len()];
@@ -1923,10 +1940,7 @@ impl Lower<'_, '_, '_> {
             });
             start += 1;
         }
-        if self.release && convention == Convention::Rust {
-            self.function.forward_arguments(&self.by_value, param_insts);
-        }
-        Ok(())
+        Ok(param_insts)
     }
 
     fn read(&mut self, home: Home, ty: Ty) -> Result<Reg> {
@@ -5840,12 +5854,14 @@ ret"
                     } else if self.module.scalar_type(ty).is_none() {
                         match arg {
                             Operand::Move(place) | Operand::Copy(place) => {
-                                values.push(self.address(place)?);
+                                let arg = self.address(place)?;
+                                values.push(arg);
                                 if self.release
                                     && sig.convention == Convention::Rust
                                     && place.parts.is_empty()
+                                    && let Value::Reg(r) = arg
                                 {
-                                    self.by_value.push(self.function.insts.len() - 1);
+                                    self.by_value.push(r);
                                 }
                             }
                             Operand::Const(_) => {

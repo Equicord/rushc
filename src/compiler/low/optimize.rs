@@ -393,25 +393,47 @@ impl Function {
         }
     }
 
-    pub fn forward_arguments(&mut self, args: &[usize], param_insts: usize) {
-        if args.is_empty() || self.slots.is_empty() {
+    pub fn forward_arguments(&mut self, args: &[Reg], param_insts: usize) {
+        if args.is_empty()
+            || self.slots.is_empty()
+            || self.signatures[self.signature as usize].convention != Convention::Rust
+        {
             return;
         }
         let uses = self.slot_uses();
         let mut remove = vec![false; self.insts.len()];
-        let mut args = args.iter().copied().peekable();
-        for block in &self.blocks {
-            while let Some(i) = args.next_if(|&i| block.range().contains(&i)) {
+        let mut by_value = vec![false; self.regs.len()];
+        for &r in args {
+            by_value[r as usize] = true;
+        }
+        let mut incoming = vec![0u32; self.blocks.len()];
+        for id in 0..self.blocks.len() {
+            self.successors(id as BlockId, |to| incoming[to as usize] += 1);
+        }
+        let mut start = 0;
+        for (id, block) in self.blocks.iter().enumerate() {
+            if id == 0
+                || incoming[id] != 1
+                || self.blocks[id - 1].terminator != Terminator::Jump(id as BlockId)
+                || self.blocks[id - 1].insts.end != block.insts.start
+                || block.pad.is_some()
+            {
+                start = block.range().start;
+            }
+            for i in block.range() {
                 let Inst::Address { out, mut addr } = self.insts[i] else {
                     continue;
                 };
+                if !by_value[out as usize] {
+                    continue;
+                }
                 let Some(call) = (i + 1..block.range().end).find(|&j| {
                     matches!(self.insts[j], Inst::Call { args, .. }
                         if self.values[args.range()].contains(&Value::Reg(out)))
                 }) else {
                     continue;
                 };
-                let start = block.range().start.max(i.saturating_sub(16));
+                let start = start.max(i.saturating_sub(16));
                 for at in (start..i).rev() {
                     let Base::Slot(s) = addr.base else { break };
                     let slot = self.slots[s as usize];
